@@ -53,6 +53,7 @@ podman run --rm --runtime /usr/local/bin/trames-run alpine uname -a
 
 * [Architecture & Implementation Roadmap](docs/architecture.md) — Complete design covering OCI lifecycle, `config.json` mapping, `openat2` / Gofer filesystem models, `AF_PACKET` + `smoltcp` CNI networking, host jail hardening, `containerd-shim-trames-v1`, and phased acceptance gates.
 * [Engineering Principles](AGENTS.md) — Shared Project Trames concurrency, memory, and development rules.
+* [AI Agent Consent (ARCP)](AGENT-CONSENT.md) — Maintainers' preferences regarding AI agent participation.
 
 ---
 
