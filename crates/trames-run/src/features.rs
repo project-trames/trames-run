@@ -9,7 +9,7 @@ pub(crate) fn document() -> Value {
         "mountOptions":["bind","rbind","private","rprivate","ro","rw","nosuid","suid",
                         "nodev","dev","noexec","exec","noatime","nodiratime","relatime","strictatime"],
         "linux":{
-            "namespaces":["pid","network","ipc","uts","mount","cgroup"],
+            "namespaces":["pid","network","ipc","uts","mount","cgroup","user"],
             "cgroup":{"v1":false,"v2":true,"systemd":false,"systemdUser":false},
             "seccomp":{
                 "enabled":true,

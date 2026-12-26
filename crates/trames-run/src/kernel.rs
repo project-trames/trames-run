@@ -17,9 +17,9 @@ use self::alloc::{
 use serde::{Deserialize, Serialize};
 use trames_host::exec as transport;
 use trames_linux::{HostAttributes, HostSpawn};
-use trames_oci::{Mount, Process, Resources, Spec};
+use trames_oci::{IdMapping, Mount, Process, Resources, Spec};
 use trames_session::{seccomp, ProcessPolicy};
-use trames_vfs::{Credentials, DeviceGrant, Errno, Vfs, AT_FDCWD};
+use trames_vfs::{Credentials, DeviceGrant, Errno, UserNamespace, Vfs, AT_FDCWD};
 
 type Result<T = ()> = core::result::Result<T, Box<dyn core::error::Error>>;
 
@@ -76,11 +76,13 @@ pub fn configure(context: serde_json::Value, launch: &mut HostSpawn) -> Result {
     match context {
         Context::Inherit => (),
         Context::Numeric(uid, gid, cwd) => {
-            let gid = gid.unwrap_or(launch.vfs.credentials.egid);
-            if uid == u32::MAX || gid == u32::MAX {
-                return Err("invalid numeric identity".into());
-            }
-            transport::set_identity(&mut launch.vfs, uid, gid);
+            let ns = &launch.vfs.credentials.user_namespace;
+            let gid = match gid {
+                Some(id) => mapped(ns, true, id)?,
+                None => launch.vfs.credentials.egid,
+            };
+            let global = mapped(ns, false, uid)?;
+            transport::set_identity(&mut launch.vfs, global, gid);
             if let Some(cwd) = cwd {
                 launch.vfs.chdir(cwd.as_bytes())?;
             }
@@ -121,14 +123,12 @@ pub fn validate(spec: &Spec) -> Result {
         return Err("only private rootfs propagation is supported".into());
     }
     for ns in &spec.linux.namespaces {
-        if ns.path.as_ref().is_some_and(|s| !s.is_empty())
-            || matches!(ns.kind.as_str(), "user" | "time")
-        {
+        if ns.path.as_ref().is_some_and(|s| !s.is_empty()) || ns.kind == "time" {
             return Err(format!("unsupported {} namespace configuration", ns.kind).into());
         }
     }
     if let Some(p) = &spec.process {
-        credentials(p)?;
+        credentials(p, &UserNamespace::default())?;
     }
     Ok(())
 }
@@ -166,6 +166,21 @@ pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Mo
     if spec.linux.namespaces.iter().any(|ns| ns.kind == "cgroup") {
         vfs.unshare_cgroup()?;
     }
+    // The parent kernel prepares all mounts using namespace root's
+    // global identity. Only the final process views enter the new namespace.
+    let user = if !spec.linux.uid_mappings.is_empty() {
+        let ns = vfs.mapped_user_namespace(
+            IdMapping::table(&spec.linux.uid_mappings).as_bytes(),
+            IdMapping::table(&spec.linux.gid_mappings).as_bytes(),
+        )?;
+        let mut setup = Credentials::user(mapped(&ns, false, 0)?, mapped(&ns, true, 0)?);
+        setup.user_namespace = vfs.credentials.user_namespace.clone();
+        setup.caps = vfs.credentials.caps.clone();
+        vfs.credentials = setup;
+        Some(ns)
+    } else {
+        None
+    };
     vfs.mkdir_at(AT_FDCWD, b"/rootfs", 0o755)?;
     grants.mount(&mut vfs, b"/rootfs", spec.root.readonly)?;
 
@@ -175,12 +190,19 @@ pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Mo
     vfs.chroot(b"/rootfs")?;
     vfs.chdir(b"/")?;
     for mount in &spec.mounts {
-        attach(&mut vfs, mount, grants).map_err(|e| format!("mount {}: {e}", mount.destination))?;
+        attach(&mut vfs, mount, grants, user.as_ref())
+            .map_err(|e| format!("mount {}: {e}", mount.destination))?;
     }
     devices(&mut vfs, spec)?;
     protect(&mut vfs, spec)?;
     if let Some(setup) = &mut staging {
         hooks::prepare(setup, grants, &spec.hooks.create_container)?;
+    }
+    if let Some(ns) = user {
+        vfs.credentials.enter_user_namespace(ns.clone());
+        if let Some(view) = &mut staging {
+            view.credentials.enter_user_namespace(ns);
+        }
     }
     Ok(Mounts { root: vfs, staging })
 }
@@ -305,7 +327,24 @@ fn options(m: &Mount) -> (bool, u64, Vec<&str>) {
             other => data.push(other),
         }
     }
+    // Rootless bundles commonly spell the read-only sysfs mount as
+    // a recursive bind. Resolve this exact pseudo-filesystem alias inside
+    // the guest. Never open the host's /sys for that request.
+    if bind && system_view(m, flags) {
+        bind = false;
+    }
     (bind, flags, data)
+}
+
+fn system_view(m: &Mount, flags: u64) -> bool {
+    matches!(m.kind.as_deref(), None | Some("none" | "bind"))
+        && m.destination == "/sys"
+        && m.source.as_deref() == Some("/sys")
+        && flags & 1 != 0
+        && (m.kind.as_deref() == Some("bind")
+            || m.options
+                .iter()
+                .any(|s| matches!(s.as_str(), "rbind" | "bind")))
 }
 
 #[cfg(target_os = "linux")]
@@ -325,7 +364,35 @@ pub fn bindings(spec: &Spec) -> impl Iterator<Item = Result<(&str, bool)>> {
     })
 }
 
-fn attach(v: &mut Vfs, m: &Mount, grants: &mut impl Grants) -> Result {
+fn mount_options(kind: &str, data: &[&str], user: Option<&UserNamespace>) -> Result<String> {
+    let Some(ns) = user.filter(|_| matches!(kind, "tmpfs" | "devpts")) else {
+        return Ok(data.join(","));
+    };
+    // The parent still owns the mount operation. Convert only UID/GID
+    // parameters. Modes, limits and all other data belong to the FS parser.
+    let mut out = String::new();
+    for (index, entry) in data.iter().flat_map(|item| item.split(',')).enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        if let Some((key @ ("uid" | "gid"), id)) = entry.split_once('=') {
+            let id = mapped(ns, key == "gid", id.parse()?)?;
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&id.to_string());
+        } else {
+            out.push_str(entry);
+        }
+    }
+    Ok(out)
+}
+
+fn attach(
+    v: &mut Vfs,
+    m: &Mount,
+    grants: &mut impl Grants,
+    user: Option<&UserNamespace>,
+) -> Result {
     let (bind, flags, data) = options(m);
     let dst = m.destination.as_bytes();
     if bind {
@@ -350,7 +417,11 @@ fn attach(v: &mut Vfs, m: &Mount, grants: &mut impl Grants) -> Result {
         }
         return Ok(());
     }
-    let kind = m.kind.as_deref().ok_or("missing mount type")?;
+    let kind = if system_view(m, flags) {
+        "sysfs"
+    } else {
+        m.kind.as_deref().ok_or("missing mount type")?
+    };
     // OCI engines use the generic cgroup name for a unified hierarchy too.
     let kind = if kind == "cgroup" { "cgroup2" } else { kind };
     if !matches!(
@@ -360,7 +431,7 @@ fn attach(v: &mut Vfs, m: &Mount, grants: &mut impl Grants) -> Result {
         return Err(format!("unsupported filesystem {kind}").into());
     }
     directory(v, &m.destination)?;
-    let options = data.join(",");
+    let options = mount_options(kind, &data, user)?;
     v.mount(
         m.source.as_deref().map(str::as_bytes),
         dst,
@@ -440,8 +511,10 @@ fn devices(v: &mut Vfs, spec: &Spec) -> Result {
             v.chown_at(
                 AT_FDCWD,
                 path,
-                dev.uid.unwrap_or(0),
-                dev.gid.unwrap_or(0),
+                IdMapping::resolve(&spec.linux.uid_mappings, dev.uid.unwrap_or(0))
+                    .ok_or("unmapped device UID")?,
+                IdMapping::resolve(&spec.linux.gid_mappings, dev.gid.unwrap_or(0))
+                    .ok_or("unmapped device GID")?,
                 true,
             )?;
         }
@@ -561,9 +634,23 @@ fn caps(list: &[String]) -> Result<u64> {
     Ok(mask)
 }
 
-fn credentials(p: &Process) -> Result<Credentials> {
-    let mut c = Credentials::user(p.user.uid, p.user.gid);
-    c.groups = p.user.additional_gids.clone();
+fn mapped(ns: &UserNamespace, group: bool, id: u32) -> Result<u32> {
+    ns.to_global(group, id)
+        .ok_or_else(|| format!("unmapped {} {id}", if group { "GID" } else { "UID" }).into())
+}
+
+fn credentials(p: &Process, ns: &UserNamespace) -> Result<Credentials> {
+    let mut c = Credentials::user_in_namespace(
+        ns.clone(),
+        mapped(ns, false, p.user.uid)?,
+        mapped(ns, true, p.user.gid)?,
+    );
+    c.groups = p
+        .user
+        .additional_gids
+        .iter()
+        .map(|&g| mapped(ns, true, g))
+        .collect::<Result<Vec<_>>>()?;
     let sets = p.capabilities.clone().unwrap_or_default();
     c.caps.bounding = caps(&sets.bounding)?;
     c.caps.permitted = caps(&sets.permitted)?;
@@ -582,11 +669,10 @@ fn credentials(p: &Process) -> Result<Credentials> {
 }
 
 pub fn apply_process(v: &mut Vfs, p: &Process) -> Result {
-    let mut c = credentials(p)?;
+    let mut c = credentials(p, &v.credentials.user_namespace)?;
     if v.credentials.caps.no_new_privs.get() {
         c.caps.no_new_privs.set();
     }
-    c.user_namespace = v.credentials.user_namespace.clone();
     c.landlock = v.credentials.landlock.clone();
     v.credentials = c;
     v.set_umask(p.user.umask.unwrap_or(0o022));

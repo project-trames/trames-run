@@ -286,6 +286,80 @@ class Bundle(unittest.TestCase):
                         os.close(writer)
                     os.close(reader)
 
+    def test_rootless_generate_and_ingress(self):
+        with tempfile.TemporaryDirectory(dir=self.base) as stage:
+            self.call('spec', '--rootless', '--bundle', stage)
+            self.spec = json.loads((Path(stage)/'config.json').read_bytes())
+        self.spec['annotations'] = self.template['annotations']
+        linux = self.spec['linux']
+        for field, owner in [('uidMappings', os.getuid()), ('gidMappings', os.getgid())]:
+            self.assertEqual(linux[field], [{'containerID':0, 'hostID':owner, 'size':1}])
+        # Like runc spec --rootless. Resolve this pseudo-filesystem within the sandbox.
+        self.spec['mounts'][-1] = {
+            'destination':'/sys', 'source':'/sys', 'type':'none',
+            'options':['rbind','nosuid','nodev','noexec','ro']}
+        self.save('id -u; id -g; stat -c "%u:%g" / /bin/busybox; '
+                  'cat /proc/self/uid_map /proc/self/gid_map; '
+                  'grep " /sys sysfs " /proc/mounts >/dev/null; '
+                  'printf mapped >/tmp/inside; cat /tmp/inside')
+        out = self.call('run', *self.opts, self.name).stdout.splitlines()
+        self.assertEqual(out[:4], [b'0',b'0',b'0:0',b'0:0'])
+        self.assertEqual(out[4].split(), [b'0', str(os.getuid()).encode(), b'1'])
+        self.assertEqual(out[5].split(), [b'0', str(os.getgid()).encode(), b'1'])
+        self.assertEqual(out[6], b'mapped')
+        self.assertEqual((self.rootfs/'tmp/inside').stat().st_uid, os.getuid())
+
+    def test_multirange_and_exec_identities(self):
+        linux = self.spec['linux']
+        linux['namespaces'].append({'type':'user'})
+        linux['uidMappings'] = [{'containerID':0,'hostID':os.getuid(),'size':1},
+                                {'containerID':50,'hostID':150000,'size':20}]
+        linux['gidMappings'] = [{'containerID':0,'hostID':os.getgid(),'size':1},
+                                {'containerID':50,'hostID':250000,'size':20}]
+        self.spec['process']['user'] = {'uid':51,'gid':54,'additionalGids':[56]}
+        shm = next(m for m in self.spec['mounts'] if m['destination'] == '/dev/shm')
+        shm['options'].extend(['uid=55','gid=56'])
+        self.save('id -u; id -g; id -G; stat -c "%u:%g" / /dev/shm; '
+                  'printf data >/dev/shm/user; stat -c "%u:%g" /dev/shm/user')
+        out = self.call('run', *self.opts, self.name).stdout.splitlines()
+        self.assertEqual(out, [b'51', b'54', b'54 56',b'0:0', b'55:56', b'51:54'])
+        self.spec['process']['user'] = {'uid':0,'gid':0}
+        self.save('/bin/sleep 45')
+        self.create()
+        self.call('start', self.name)
+        out = self.call('exec','-u','51:56',self.name,'/bin/sh','-ec','id -u; id -g').stdout
+        self.assertEqual(out,b'51\n56\n')
+        self.call('exec','-u','71:56',self.name,'/bin/true',code=None)
+        self.call('exec','-u','51:72',self.name,'/bin/true',code=None)
+        child = copy.deepcopy(self.spec['process'])
+        child.update(user={'uid':55,'gid':56,'additionalGids':[60]},args=['/usr/bin/id','-G'])
+        process = self.base/'mapped-process.json'
+        process.write_text(json.dumps(child))
+        args = ['exec','--process',process,self.name]
+        self.assertEqual(self.call(*args).stdout,b'56 60\n')
+        child['user']['additionalGids'].append(2)
+        process.write_text(json.dumps(child))
+        self.call(*args, code=None)
+        self.state_is('running')
+
+    def test_user_map_rejections_at_create(self):
+        linux = self.spec['linux']
+        root = {'containerID':0, 'hostID':os.getuid(), 'size':1}
+        linux['namespaces'].append({'type':'user'})
+        linux['gidMappings'] = [{'containerID':0, 'hostID':os.getgid(), 'size':1}]
+        for uids in ([], [root,root], [root,dict(root,containerID=1)],
+                     [dict(root,containerID=i,hostID=i) for i in range(341)],
+                     [dict(root,containerID=i,hostID=i+1000000000) for i in range(340)]):
+            linux['uidMappings'] = uids
+            self.save()
+            self.create(code=None)
+            self.assertFalse((self.state/self.name).exists())
+        linux['uidMappings'] = [root]
+        linux['devices'] = [dict(path='/dev/my-null', type='c', major=1,minor=3,gid=1)]
+        self.save()
+        self.create(code=None)
+        self.assertFalse((self.state/self.name).exists())
+
     def test_snapshot_and_last_status(self):
         self.save('echo "started $$"; exit 37')
         self.create()

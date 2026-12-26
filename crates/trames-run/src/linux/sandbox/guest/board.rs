@@ -138,15 +138,21 @@ impl Prepared {
         let sources = Sources::open(init)?;
         let (gateway, published) = crate::linux::network::guest(&init.launch)?;
         *ports = published;
-        let directories: Vec<_> = sources.0.iter().map(|g| g.directory).collect();
+        let directories: Vec<_> = sources.grants.iter().map(|g| g.directory).collect();
         let mut payload = b"TRMESOC4".to_vec();
         let hooks = &init.spec.hooks;
         let state = (!hooks.create_container.is_empty() || !hooks.start_container.is_empty())
             .then_some(state);
         serde_json::to_writer(&mut payload, &(&init.spec, directories, state))?;
         let mut devices = Vec::new();
-        for grant in sources.0 {
-            devices.push(trames_vfs::export_host_grant(grant.file, grant.readonly)?);
+        let (uid, gid) = sources.owner;
+        for grant in sources.grants {
+            devices.push(trames_vfs::export_host_grant_as(
+                grant.file,
+                grant.readonly,
+                uid,
+                gid,
+            )?);
         }
         Ok(Self {
             devices,

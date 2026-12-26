@@ -141,11 +141,84 @@ pub struct Linux {
     pub seccomp: Option<crate::seccomp::Seccomp>,
     pub devices: Vec<Device>,
     pub namespaces: Vec<Namespace>,
+    pub uid_mappings: Vec<IdMapping>,
+    pub gid_mappings: Vec<IdMapping>,
     pub resources: Resources,
     pub masked_paths: Vec<String>,
     pub readonly_paths: Vec<String>,
     pub cgroups_path: Option<String>,
     pub rootfs_propagation: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdMapping {
+    #[serde(rename = "containerID")]
+    pub container_id: u32,
+    #[serde(rename = "hostID")]
+    pub host_id: u32,
+    pub size: u32,
+}
+
+impl IdMapping {
+    pub fn resolve(maps: &[Self], id: u32) -> Option<u32> {
+        if id == u32::MAX {
+            return None;
+        }
+        if maps.is_empty() {
+            return Some(id);
+        }
+        maps.iter().find_map(|m| {
+            let offset = id.checked_sub(m.container_id)?;
+            if offset < m.size {
+                m.host_id.checked_add(offset)
+            } else {
+                None
+            }
+        })
+    }
+    /// One write to uid_map or gid_map in the shared kernel.
+    pub fn table(maps: &[Self]) -> String {
+        use core::fmt::Write;
+        let mut out = String::new();
+        for m in maps {
+            writeln!(out, "{} {} {}", m.container_id, m.host_id, m.size).unwrap();
+        }
+        out
+    }
+    fn validate(maps: &[Self], user: bool, name: &str) -> Result<()> {
+        if maps.is_empty() && !user {
+            return Ok(());
+        }
+        if !user || Self::resolve(maps, 0).is_none() || maps.is_empty() {
+            return Err(format!(
+                "{name} mappings require a user namespace and mapped root"
+            ));
+        }
+        // Reject overlarge procfs writes at create, including when Guest
+        // defers construction of its namespace until start.
+        if maps.len() > 340 || Self::table(maps).len() >= 4096 {
+            return Err(format!("{name} mappings exceed the kernel map limits"));
+        }
+        for parent in [false, true] {
+            let mut ranges: Vec<_> = maps
+                .iter()
+                .map(|m| (if parent { m.host_id } else { m.container_id }, m.size))
+                .collect();
+            ranges.sort_unstable();
+            let mut end = 0;
+            for (first, count) in ranges {
+                if count == 0 || first < end {
+                    return Err(format!("empty or overlapping {name} mapping"));
+                }
+                // The exclusive end may equal, but never include, (uid_t)-1.
+                end = first
+                    .checked_add(count)
+                    .ok_or_else(|| format!("invalid {name} mapping"))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -384,6 +457,22 @@ impl Spec {
                 return Err(format!("invalid or duplicate namespace {}", ns.kind));
             }
         }
+        let user = self.linux.namespaces.iter().any(|ns| ns.kind == "user");
+        let (uids, gids) = (&self.linux.uid_mappings, &self.linux.gid_mappings);
+        IdMapping::validate(uids, user, "UID")?;
+        IdMapping::validate(gids, user, "GID")?;
+        if let Some(process) = &self.process {
+            if IdMapping::resolve(uids, process.user.uid).is_none()
+                || IdMapping::resolve(gids, process.user.gid).is_none()
+                || process
+                    .user
+                    .additional_gids
+                    .iter()
+                    .any(|&g| IdMapping::resolve(gids, g).is_none())
+            {
+                return Err("unmapped process identity".into());
+            }
+        }
         for (name, value) in &self.linux.sysctl {
             if name
                 .split('.')
@@ -407,8 +496,8 @@ impl Spec {
                 || device.major > 4095
                 || device.minor > 1048575
                 || device.file_mode.is_some_and(|n| n > 0o7777)
-                || device.uid == Some(u32::MAX)
-                || device.gid == Some(u32::MAX)
+                || IdMapping::resolve(uids, device.uid.unwrap_or(0)).is_none()
+                || IdMapping::resolve(gids, device.gid.unwrap_or(0)).is_none()
             {
                 return Err(format!("invalid device {:?}", device.path));
             }
@@ -487,6 +576,54 @@ mod tests {
             .process
             .is_none());
     }
+    #[test]
+    fn id_map_must_fit_one_kernel_write() {
+        let mut rows: Vec<_> = (0..341)
+            .map(|i| IdMapping {
+                container_id: i,
+                host_id: i,
+                size: 1,
+            })
+            .collect();
+        assert!(IdMapping::validate(&rows, true, "UID").is_err());
+        rows.pop();
+        assert!(IdMapping::validate(&rows, true, "UID").is_ok());
+        for m in &mut rows {
+            m.host_id += 1_000_000_000;
+        }
+        assert!(IdMapping::validate(&rows, true, "UID").is_err());
+    }
+    #[test]
+    fn id_maps_validate_both_views_and_cover_process_ids() {
+        let mut v = bundle();
+        let root = json!({"containerID":0,"hostID":1000,"size":1});
+        v["linux"] = json!({"namespaces":[{"type":"user"}],"uidMappings":[root,{"containerID":1,"hostID":100000,"size":65536}],"gidMappings":[root]});
+        v["process"]["user"] = json!({"uid":333,"gid":0});
+        let ok = Spec::parse(v.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            IdMapping::resolve(&ok.linux.uid_mappings, 333),
+            Some(100332)
+        );
+        for (inside, outside, count) in [
+            (0u32, 2u32, 1u32),
+            (1, 1000, 1),
+            (1, 8, 0),
+            (1, u32::MAX, 500),
+            (u32::MAX, 2, 1),
+            (1, 2, 332),
+        ] {
+            let mut bad = v.clone();
+            bad["linux"]["uidMappings"][1] =
+                json!({"containerID":inside,"hostID":outside,"size":count});
+            assert!(Spec::parse(bad.to_string().as_bytes()).is_err(), "{bad}");
+        }
+        let mut extra = v.clone();
+        extra["process"]["user"]["additionalGids"] = json!([1]);
+        assert!(Spec::parse(extra.to_string().as_bytes()).is_err());
+        v["linux"]["namespaces"] = json!([]);
+        assert!(Spec::parse(v.to_string().as_bytes()).is_err());
+    }
+
     #[test]
     fn invalid_inputs_fail_closed() {
         for (key, val) in [

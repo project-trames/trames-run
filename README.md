@@ -96,6 +96,24 @@ container hooks run through Trames. `createContainer` sees the mounted tree
 under `/rootfs` and runs a pinned executable from the runtime namespace.
 `startContainer` resolves its executable inside the final container root.
 
+## Explicit user mappings
+
+Running a bundle as an ordinary user works with the default spec. For an
+engine-style user namespace, generate `config.json` in a fresh bundle with
+
+```sh
+"$bin" spec --rootless -b bundle
+```
+
+This maps container UID and GID 0 to the caller's real IDs. In this
+single-ID namespace an exec requesting an additional user will fail.
+To use more identities, supply non-overlapping `linux.uidMappings` and
+`linux.gidMappings` ranges in the bundle. Both maps must include root.
+The kernel checks process IDs, supplementary groups and mount ownership.
+A mapped ID gives the process no additional access to native files.
+Host file operations still run as the runtime caller. Trames does not invoke
+host user namespace tools or change host credentials.
+
 ## Publish a service as an ordinary user
 
 Configure a trusted bundle to listen on TCP port 8080 on the container's
@@ -151,7 +169,8 @@ See [architecture and limits](docs/architecture.md) and the
 [Hosted results](docs/validation/hosted-oci-20261226.md) and
 [dual-backend results](docs/validation/guest-oci-20261226.md), plus
 [hooks and feature reporting](docs/validation/oci-hooks-20261226.md) and
-[ports, terminals and output drain](docs/validation/oci-ports-20261226.md). The OCI v1.2 target
+[ports, terminals and output drain](docs/validation/oci-ports-20261226.md) and
+[rootless bundles](docs/validation/oci-rootless-20261226.md). The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,
 the current file grants and host process restrictions have not been qualified
 for running untrusted workloads. Avoid granting host secrets or the runtime

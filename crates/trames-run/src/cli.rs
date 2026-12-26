@@ -8,7 +8,7 @@ pub const HELP: &str = "\
 Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
 
   features                            Print OCI runtime features as JSON
-  spec [-b BUNDLE]                    Write a new config.json for rootfs/
+  spec [--rootless] [-b BUNDLE]       Write a new config.json for rootfs/
   create [-b BUNDLE] [OPTIONS] ID      Prepare a container without running argv
   start ID                             Start the configured guest process
   run [-b BUNDLE] [-d] [OPTIONS] ID    Create, start and wait (or detach)
@@ -125,6 +125,7 @@ pub struct Cli {
     pub root: Option<PathBuf>,
     pub command: String,
     pub bundle: PathBuf,
+    pub rootless_spec: bool,
     pub launch: Launch,
     pub id: String,
     pub pid_file: Option<PathBuf>,
@@ -252,6 +253,7 @@ impl Cli {
                         exec_opt = true;
                         out.process = Some(val()?.into())
                     }
+                    "--rootless" if out.command == "spec" => out.rootless_spec = flag()?,
                     "--rootless" if out.command.is_empty() => {
                         if !matches!(val()?.as_str(), "true" | "auto") {
                             return Err("expected --rootless auto|true".into());
@@ -344,6 +346,26 @@ impl Cli {
             ],
             "linux":{"namespaces":(["pid","network","ipc","uts","mount","cgroup"]).map(|s|serde_json::json!({"type":s}))}
         });
+        #[cfg(target_os = "linux")]
+        let body = if self.rootless_spec {
+            let mut doc = body;
+            // SAFETY: identity queries take no pointers and do not change credentials.
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            let linux = &mut doc["linux"];
+            linux["namespaces"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"type":"user"}));
+            linux["uidMappings"] = serde_json::json!([{"containerID":0,"hostID":uid,"size":1}]);
+            linux["gidMappings"] = serde_json::json!([{"containerID":0,"hostID":gid,"size":1}]);
+            doc
+        } else {
+            body
+        };
+        #[cfg(not(target_os = "linux"))]
+        if self.rootless_spec {
+            return Err("spec --rootless requires the Linux caller's UID and GID".into());
+        }
         let bytes = serde_json::to_vec_pretty(&body)?;
         Spec::parse(&bytes)?;
         let mut f = fs::File::create_new(self.bundle.join("config.json"))?;

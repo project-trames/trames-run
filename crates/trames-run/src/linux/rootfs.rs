@@ -61,7 +61,10 @@ pub struct Grant {
     pub readonly: bool,
 }
 
-pub struct Sources(pub VecDeque<Grant>);
+pub struct Sources {
+    pub grants: VecDeque<Grant>,
+    pub owner: (u32, u32),
+}
 
 impl Sources {
     pub fn open(init: &Init) -> Result<Self> {
@@ -95,20 +98,34 @@ impl Sources {
                 readonly: true,
             });
         }
-        Ok(Self(grants))
+        // Without a user namespace the embedding projects the grant
+        // owner to guest root. An explicit map instead needs the actual
+        // native numbers, including IDs outside its ranges.
+        let owner = if spec.linux.uid_mappings.is_empty() {
+            (0, 0)
+        } else {
+            // SAFETY: querying real IDs has no memory arguments or effects.
+            unsafe { (libc::getuid(), libc::getgid()) }
+        };
+        Ok(Self { grants, owner })
     }
 }
 
 impl kernel::Grants for Sources {
     fn is_directory(&self) -> Result<bool> {
-        Ok(self.0.front().ok_or("missing filesystem grant")?.directory)
+        Ok(self
+            .grants
+            .front()
+            .ok_or("missing filesystem grant")?
+            .directory)
     }
     fn mount(&mut self, vfs: &mut Vfs, target: &[u8], readonly: bool) -> Result {
-        let g = self.0.pop_front().ok_or("missing filesystem grant")?;
+        let g = self.grants.pop_front().ok_or("missing filesystem grant")?;
         if readonly != g.readonly {
             return Err("filesystem grant mismatch".into());
         }
-        vfs.mount_host_file(target, g.file, readonly)?;
+        let (uid, gid) = self.owner;
+        vfs.mount_host_file_as(target, g.file, readonly, uid, gid)?;
         Ok(())
     }
 }
