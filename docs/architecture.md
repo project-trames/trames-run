@@ -26,8 +26,8 @@
 
 1. `create` 由目录创建操作抢占一个 ID，并用文件锁保护建立和销毁。CLI 在私有通道中发送配置快照，沙盒检查 KVM、装配 VFS、资源与控制端点后才报告 `created`。此时不会按 `process.args` 查找或运行用户程序。失败回收新建资源，保留调用方提供的 bundle。
 2. `start` 在原沙盒解析 Guest 的 cwd、PATH 和可执行文件，保留空参数和空环境。装载成功并进入 Session 初始化后发布 `running`。状态只由沙盒写入，短命进程的退出不会被 CLI 的迟到更新覆盖。
-3. 运行中通过 `control.sock` 传递信号、暂停和恢复请求。控制 socket 与 `control.exec` 注册在原 HostWait。后者使用共用 CLI 和 Runtime 的 TRMEXEC1 与 HostSpawn，保留独立字节流和进程退出状态。控制消息不参与普通访存和任务调度。
-4. 终端由 Guest PTY 处理行规。带 `--console-socket` 的创建通过 SCM_RIGHTS 发出宿主 PTY 主端，宿主从端使用 raw 模式。普通前台 CLI 退出后恢复调用方终端。
+3. 运行中通过 `control.sock` 传递信号、暂停和恢复请求。控制 socket 与 `control.exec` 注册在原 HostWait。后者复用共用 CLI 的流传输和 Runtime 的 HostSpawn。原 TRMEXEC1 仍可用。按需启用的 TRMEXEC2 携带进程配置，收到 Guest PID 之后才确认成功。额外进程有独立的输入输出、身份、环境、资源限额与退出状态。控制消息不参与普通访存和任务调度。
+4. 引擎发起的分离式 exec 由一个可等待的转发进程保持原连接，pid-file 记录其宿主 PID。命令未获准时不发布 PID。终端由 Guest PTY 处理行规。带 `--console-socket` 的创建通过 SCM_RIGHTS 发出宿主 PTY 主端，宿主从端使用 raw 模式。普通前台 CLI 退出后恢复调用方终端。
 5. 沙盒用原子替换发布 `state.json`。除 OCI 字段外，内部记录还有启动标识、宿主进程出生时间、后端与退出码。对外 `state` 单独序列化。pidfd 用于等待与必要的强制终止，宿主 PID 复用或沙盒崩溃后不能向其他进程发信号。非正常死亡且没有退出记录时不伪造成功。
 6. 普通 `delete` 只接受 `stopped`。`delete --force` 是清理扩展。`run` 复用相同路径，前台模式等待并删除。独立的 `wait` 不保留额外服务进程。
 
@@ -43,7 +43,7 @@
 
 ## 后续交付
 
-1. 完善容器资源限制、宿主授权、hooks、seccomp、故障恢复和引擎的 exec 约定。
+1. 完善容器资源限制、宿主授权、hooks、seccomp和故障恢复。
 2. 将 Guest 驻留执行接入相同的生命周期并验证实际后端。按同机、同架构、相同负载比较固定驻留、首次执行、回收和内部交接开销。
-3. 继续验证 Docker 和 Podman 的 exec、终端和资源统计。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。端口发布、DNS、宿主限额与统计分别验收。
+3. 继续验证 Docker 和 Podman 的终端和资源统计。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。端口发布、DNS、宿主限额与统计分别验收。
 4. 按授权接入 GPU。专用 containerd shim 与 Kubernetes 多容器 Pod 共享沙盒后续单独验证。保留各容器独立根目录、PID 语义和子组额度。

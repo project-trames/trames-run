@@ -12,7 +12,8 @@ Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
   start ID                             Start the configured guest process
   run [-b BUNDLE] [-d] [OPTIONS] ID    Create, start and wait (or detach)
   state ID | list [-f json]            Show OCI state
-  exec [-t] [--cwd DIR] [-e K=V] ID COMMAND [ARG ...]
+  exec [-d] [-t] [--cwd DIR] [-u UID:GID] [-e K=V] ID COMMAND [ARG ...]
+  exec [--detach] --process FILE [--pid-file PATH] ID
   kill ID [SIGNAL]                     Deliver a signal to guest PID 1
   pause ID | resume ID                 Suspend or resume guest execution
   wait ID                              Wait for exit and print the exit code

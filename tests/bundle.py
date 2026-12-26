@@ -147,6 +147,73 @@ class Bundle(unittest.TestCase):
         self.assertEqual(self.call('wait', self.name).stdout, b'42\n')
         self.state_is('stopped')
 
+    def test_exec_process_attributes_and_failed_admission(self):
+        self.spec['process']['env'].append('INIT_ONLY=secret')
+        self.save('/bin/sleep 30')
+        self.create()
+        self.call('start', self.name)
+        path = self.base / 'process.json'
+        command = {'args':['/bin/sh','-ec',
+            'test -z "$INIT_ONLY"; test "$EXACT" = "a=b"; test "$PWD" = /tmp; '
+            'id; ulimit -Sn; ulimit -Hn; cat /proc/self/oom_score_adj; umask; exit 23'],
+            'env':['EXACT=a=b','PATH=/bin:/usr/bin'], 'cwd':'/tmp',
+            'user':{'uid':3211,'gid':1123,'additionalGids':[2,11],'umask':63},
+            'noNewPrivileges':True, 'oomScoreAdj':243,
+            'rlimits':[{'type':'RLIMIT_NOFILE','soft':27,'hard':53}]}
+        path.write_text(json.dumps(command))
+        result = self.call('exec', '--process', path, self.name, code=23)
+        self.assertIn(b'uid=3211', result.stdout)
+        self.assertIn(b'gid=1123', result.stdout)
+        self.assertIn(b'groups=2', result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-4:], [b'27', b'53', b'243', b'0077'])
+        preserved = self.call('exec', self.name, '/bin/sh', '-ec',
+                              'test "$INIT_ONLY" = secret; test "$PWD" = /; id -u; ulimit -Sn')
+        self.assertEqual(preserved.stdout.splitlines()[0], b'0')
+        self.assertNotEqual(preserved.stdout.splitlines()[1], b'27')
+        numeric = self.call('exec', '-u', '1111:2222', self.name, '/usr/bin/id')
+        self.assertIn(b'uid=1111 gid=2222', numeric.stdout)
+        self.call('exec', '-u', '1111:2222', '--cwd', '/root', self.name,
+                  '/bin/true', code=126)
+        pidfile = self.base / 'missing-exec.pid'
+        self.call('exec', '--pid-file', pidfile, self.name, '/absent', code=127)
+        self.assertFalse(pidfile.exists())
+        command['args'] = ['/absent']
+        path.write_text(json.dumps(command))
+        self.call('exec','--detach','--pid-file',pidfile,'--process',path,self.name,code=None)
+        self.assertFalse(pidfile.exists())
+        self.state_is('running')
+        self.call('kill', self.name, 'KILL')
+        self.assertEqual(self.call('wait', self.name).stdout, b'137\n')
+
+    def test_detached_exec_terminal(self):
+        self.save('/bin/sleep 30')
+        self.create()
+        self.call('start', self.name)
+        pidfile = self.base / 'exec.pid'
+        path = str(self.base / 'exec-console.sock')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.settimeout(5)
+            listener.bind(path)
+            listener.listen()
+            self.call('exec', '-d', '-t', '--console-socket', path, '--pid-file', pidfile,
+                      self.name, '/bin/sh', '-ec', 'test -t 0; read x; echo "reply-$x"')
+            peer, _ = listener.accept()
+            with peer:
+                _, ancillary, _, _ = peer.recvmsg(256, socket.CMSG_SPACE(4))
+            self.assertEqual(ancillary[0][:2], (socket.SOL_SOCKET, socket.SCM_RIGHTS))
+            master = struct.unpack('i', ancillary[0][2][:4])[0]
+        pid = int(pidfile.read_text())
+        self.assertNotEqual(pid, int(self.pidfile.read_text()))
+        watcher = os.pidfd_open(pid)
+        try:
+            os.write(master,b'hello\n')
+            self.assertTrue(select.select([watcher],[],[],6)[0])
+            self.assertIn(b'reply-hello', os.read(master,4096))
+            self.state_is('running')
+        finally:
+            os.close(watcher)
+            os.close(master)
+
     def test_foreground_signals(self):
         self.save('trap "exit 43" TERM; echo ready; while :; do sleep 0.1; done')
         with subprocess.Popen([*self.cli, 'run', *self.opts, self.name],

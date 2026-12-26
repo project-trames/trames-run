@@ -30,6 +30,10 @@ fn run(log: &mut cli::Log) -> Result<u8> {
     if args == ["__boot"] {
         return linux::boot();
     }
+    #[cfg(target_os = "linux")]
+    if args == ["__exec"] {
+        return linux::exec_proxy();
+    }
     let cli = cli::Cli::parse(args, log)?;
     match cli.command.as_str() {
         "help" => print!("{}", cli::HELP),

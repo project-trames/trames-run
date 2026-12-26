@@ -512,14 +512,22 @@ fn credentials(p: &Process) -> Result<Credentials> {
     Ok(c)
 }
 
-pub fn process(v: &mut Vfs, p: &Process) -> Result<(Arc<trames_vfs::ExecutableFile>, Vec<String>)> {
+pub fn apply_process(v: &mut Vfs, p: &Process) -> Result {
     let mut c = credentials(p)?;
+    if v.credentials.caps.no_new_privs.get() {
+        c.caps.no_new_privs.set();
+    }
     c.user_namespace = v.credentials.user_namespace.clone();
     c.landlock = v.credentials.landlock.clone();
     v.credentials = c;
     v.set_umask(p.user.umask.unwrap_or(0o022));
     v.chdir(p.cwd.as_bytes())
         .map_err(|e| format!("cwd {}: {e}", p.cwd))?;
+    Ok(())
+}
+
+pub fn process(v: &mut Vfs, p: &Process) -> Result<(Arc<trames_vfs::ExecutableFile>, Vec<String>)> {
+    apply_process(v, p)?;
     let name = &p.args[0];
     let open = |file: &str| v.executable_file_at(AT_FDCWD, file.as_bytes(), 0);
     if name.contains('/') {

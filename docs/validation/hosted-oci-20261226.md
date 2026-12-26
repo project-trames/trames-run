@@ -43,3 +43,10 @@ aarch64 使用 runc 1.3.4 的 `runc spec` 生成原始配置，在现成 Alpine 
 - Docker 通过 containerd 的 runc v2 shim 调用 trames-run，Podman 通过 conmon，使用 cgroupfs 和 `--cgroups=no-conmon`。
 - `tests/engine.py` 两端通过。前台 `run --rm` 验证 Guest PID 1、/etc/hostname、Seccomp 2 和退出 37。后台容器输出就绪日志，经引擎 TERM 后 wait 返回 42，随后删除。
 - 两端使用 `--network=none`，保留引擎生成的 seccomp 配置。测试明确选择 `apparmor=unconfined`，初始的具名 AppArmor 配置按预期被拒绝。未证明具名策略、普通用户引擎、外部网络或不受信任负载的兼容性。
+
+## 第四轮 · 执行附加命令
+
+共享 Runtime `3f71af4c6f457ad81c9a72d0f5a9a805a48e03f0`，共用 CLI `c457af64a1dc38c74a6b378f7e9e37256ddd9c3b`。两台宿主的四组 Hosted 验收各通过 17/17。Apple 与 Linux 原生的命令通道测试各 7/7。
+
+- 交互终端在同一容器中分离启动，验证主端交接、宿主 PID 和退出。OCI process 对象的环境整体替换、附加组、umask、OOM 分值、软硬限额均不影响下一次 exec。非 root 进入权限为 0700 的 /root 返回 126，缺失入口返回 127，失败不生成 pid-file。
+- 沿用第三轮隔离条件，Docker 和 Podman 的 exec 都验证 UID 3211、GID 1123、工作目录 /tmp 和带等号的环境变量，逐字节比对 128 KiB 二进制流并返回 17。原容器继续运行，TERM 后 wait 仍返回 42。

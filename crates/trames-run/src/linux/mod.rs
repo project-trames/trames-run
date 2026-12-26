@@ -183,34 +183,9 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
     dir.lock()?;
     let mut child = None;
     let result = (|| -> Result {
-        let (mut pipe, other) = UnixStream::pair()?;
-        let child_fd = other.as_raw_fd();
-        let mut command = Command::new(std::env::current_exe()?);
-        command.arg("__boot");
-        // SAFETY: the single child uses only async-signal-safe operations until
-        // exec. fd 3 is a private bootstrap channel, never a guest descriptor.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() == -1
-                    || libc::dup2(child_fd, 3) == -1
-                    || libc::fcntl(3, libc::F_SETFD, 0) == -1
-                    || libc::syscall(
-                        libc::SYS_close_range,
-                        4u32,
-                        u32::MAX,
-                        libc::CLOSE_RANGE_CLOEXEC,
-                    ) == -1
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        child = Some(command.spawn()?);
-        drop(other);
-        pipe.write_all(&serde_json::to_vec(&request)?)?;
-        pipe.shutdown(std::net::Shutdown::Write)?;
-        control::response(&pipe)?;
+        let (boot, mut pipe) = spawn_session("__boot", None)?;
+        child = Some(boot);
+        send_init(&mut pipe, &request)?;
         if cli.command == "run" {
             control::request(&dir, control::START)?;
         }
@@ -238,6 +213,55 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
         dir.remove()?;
     }
     Ok(code)
+}
+
+/// Start one independently waitable session. Descriptor 3 is the private
+/// bootstrap socket. A detached exec additionally retains its original,
+/// already connected sandbox endpoint on descriptor 4.
+fn spawn_session(mode: &str, endpoint: Option<&UnixStream>) -> Result<(Child, UnixStream)> {
+    let (pipe, other) = UnixStream::pair()?;
+    let child_fd = other.as_raw_fd();
+    let endpoint = endpoint.map(AsRawFd::as_raw_fd);
+    // The directory and connected endpoint are opened before the socket pair.
+    // Never overwrite a live source in the descriptor shuffle.
+    if endpoint == Some(3) {
+        return Err("reserved bootstrap descriptor in use".into());
+    }
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg(mode);
+    // SAFETY: no allocation, environment access or locking between fork and
+    // exec. CLOEXEC leaves the Command error channel intact on exec failure.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::setsid() == -1
+                || libc::dup2(child_fd, 3) == -1
+                || libc::fcntl(3, libc::F_SETFD, 0) == -1
+                || libc::syscall(
+                    libc::SYS_close_range,
+                    4u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(fd) = endpoint {
+                if libc::dup2(fd, 4) == -1 || libc::fcntl(4, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    Ok((child, pipe))
+}
+
+fn send_init(pipe: &mut UnixStream, request: &impl Serialize) -> Result {
+    pipe.write_all(&serde_json::to_vec(request)?)?;
+    pipe.shutdown(std::net::Shutdown::Write)?;
+    control::response(pipe)
 }
 
 fn reap(child: &mut Child) {
@@ -271,18 +295,27 @@ fn wait_foreground(dir: &Directory, child: &mut Child, signals: &Signals) -> Res
 
 /// Internal re-exec only. The CLI reads config exactly once, and transfers an
 /// owned snapshot through a private socket so start never consults the bundle.
-pub fn boot() -> Result<u8> {
+fn inherited(descriptor: i32) -> Result<UnixStream> {
     // SAFETY: validate the inherited fd before taking ownership. Reject an
     // accidental interactive invocation without a bootstrap socket.
     let pipe = unsafe {
-        let fd = libc::fcntl(3, libc::F_DUPFD_CLOEXEC, 4);
+        let fd = libc::fcntl(descriptor, libc::F_DUPFD_CLOEXEC, 5);
         if fd == -1 {
             return Err("missing bootstrap channel".into());
         }
-        libc::close(3);
+        libc::close(descriptor);
         UnixStream::from_raw_fd(fd)
     };
     pipe.peer_addr()?;
+    Ok(pipe)
+}
+
+pub fn exec_proxy() -> Result<u8> {
+    exec::proxy()
+}
+
+pub fn boot() -> Result<u8> {
+    let pipe = inherited(3)?;
     let result = prepare(&pipe);
     match result {
         Err(e) => {
@@ -313,10 +346,6 @@ fn prepare(pipe: &UnixStream) -> Result<hosted::Sandbox> {
     };
     let record = Record::new(state, init.launch.backend)?;
     dir.save(&record)?;
-    // SAFETY: applies only to the sandbox and every thread it will create.
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
     let mut sandbox = hosted::Sandbox::prepare(init, dir, record)?;
     sandbox.record.state.status = sandbox.record.state.status.transition(Operation::Ready)?;
     sandbox.dir.save(&sandbox.record)?;

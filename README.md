@@ -64,6 +64,12 @@ users, with a private per-UID fallback. Supply the same `--root` to every
 invocation to choose another directory. The CLI returns the guest exit code
 for foreground `run` and `exec`. `wait` prints it.
 
+`exec --process process.json ID` accepts an OCI process object. Its environment
+replaces the initial one. For a simple command, use `exec -u 1000:1000 --cwd /tmp`
+and `--env KEY=value` before the ID. A detached exec publishes a waitable relay
+PID only after the common kernel has admitted the command. A detached terminal
+also requires a console socket.
+
 ## Engine smoke tests
 
 For an isolated test engine with the runtime already registered, use a trusted

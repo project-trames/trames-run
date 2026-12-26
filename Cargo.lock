@@ -876,7 +876,7 @@ dependencies = [
 [[package]]
 name = "trames-cli-common"
 version = "0.1.0"
-source = "git+https://github.com/project-trames/trames-cli?rev=be4f9a7de05904092ee4284905e57a92b7816307#be4f9a7de05904092ee4284905e57a92b7816307"
+source = "git+https://github.com/project-trames/trames-cli?rev=c457af64a1dc38c74a6b378f7e9e37256ddd9c3b#c457af64a1dc38c74a6b378f7e9e37256ddd9c3b"
 dependencies = [
  "libc",
  "serde",

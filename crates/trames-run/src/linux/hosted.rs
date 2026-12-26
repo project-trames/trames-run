@@ -214,10 +214,10 @@ impl Sandbox {
             }
             runtime.enable_terminal(terminal)?;
         }
-        self.exec = Some(Server::bind(
-            &self.dir.entry("control.sock"),
-            p.env.clone(),
-        )?);
+        self.exec = Some(
+            Server::bind(&self.dir.entry("control.sock"), p.env.clone())?
+                .with_admission(super::exec::configure),
+        );
         let policy = std::mem::take(&mut self.policy);
         match runtime.run_with_policy(self, u64::MAX, policy) {
             Ok(exit) => Ok(exit.code),

@@ -42,6 +42,15 @@ def run():
             finally:
                 p.terminate()
                 p.wait(timeout=5)
+        payload = bytes(range(256)) * 512
+        echoed = invoke('exec', '-i', '--user', '3211:1123', '--workdir', '/tmp', '-e', 'CUSTOM=a=b',
+                        name, '/bin/sh', '-ec',
+                        'test "$(id -u)" = 3211; test "$(id -g)" = 1123; '
+                        'test "$PWD" = /tmp; test "$CUSTOM" = a=b; cat; exit 17',
+                        code=17, data=payload)
+        if echoed != payload:
+            raise RuntimeError('exec binary stream mismatch')
+        print(options.engine, 'exec returned 17 with numeric credentials, cwd and binary I/O')
         invoke('kill', '--signal', 'TERM', name)
         status = invoke('wait', name).strip()
         if status != b'42':
