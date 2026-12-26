@@ -55,6 +55,24 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
     };
     match cli.command.as_str() {
         "state" => println!("{}", serde_json::to_string(&dir.record()?.state)?),
+        "network" => {
+            let rec = dir.record()?;
+            let link = match rec.state.status {
+                Status::Created | Status::Running | Status::Paused => rec.network,
+                _ => None,
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string(&link)?);
+            } else if let Some(link) = link {
+                println!(
+                    "{} {} {} {}",
+                    link.segment.as_deref().unwrap_or("-"),
+                    link.name,
+                    link.ipv4,
+                    link.ipv6
+                );
+            }
+        }
         "ports" => {
             let rec = dir.record()?;
             let ports = match rec.state.status {

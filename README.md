@@ -138,6 +138,29 @@ machines. The sandbox owns the listeners from create through exit.
 `--network virtual` also enables egress. Publishing requires this option
 on either backend. The runtime does not install host firewall rules.
 
+## Connect two containers
+
+Join a named segment explicitly on each `create` or `run` command. For
+example, give a database a stable name and start a client on the other
+backend. Both bundles must configure a resolver that queries `10.0.0.1`
+or `fd00::1` to use the built-in DNS records. One option is a read-only
+OCI bind of a caller-supplied `resolv.conf` containing
+`nameserver 10.0.0.1` at `/etc/resolv.conf`.
+
+```sh
+"$bin" run -d -b database --network virtual --segment dev --alias db database </dev/null >db.log 2>&1
+"$bin" network -f json database
+"$bin" run -b client --backend guest --network virtual --segment dev client
+"$bin" delete -f database
+```
+
+Use `db.trames` from the client. Every active node also has a numeric
+`envN.trames` name. The segment and case-insensitive alias live under
+the same owner's `--root`. Treat segment members as trusted LAN peers.
+Local names do not require port publication. A segment retains the
+outbound access of `--network virtual`. Leave out `--segment` for a
+private virtual network, or leave out both flags for isolated loopback.
+
 ## Engine smoke tests
 
 For an isolated test engine with the runtime already registered, use a trusted
@@ -162,15 +185,20 @@ target="$(uname -m)-unknown-linux-musl"
 rustup target add "$target"
 rustc --target "$target" --edition=2021 -O tests/network.rs -o target/service
 python3 tests/network.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
+python3 tests/segment.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
+python3 tests/segment.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service --ipv6
 python3 tests/residency.py --binary target/release/trames-run --rootfs bundle/rootfs
 ```
 
-See [architecture and limits](docs/architecture.md) and the
-[Hosted results](docs/validation/hosted-oci-20261226.md) and
-[dual-backend results](docs/validation/guest-oci-20261226.md), plus
-[hooks and feature reporting](docs/validation/oci-hooks-20261226.md) and
-[ports, terminals and output drain](docs/validation/oci-ports-20261226.md) and
-[rootless bundles](docs/validation/oci-rootless-20261226.md). The OCI v1.2 target
+See [architecture and limits](docs/architecture.md) and the validation notes
+for [Hosted](docs/validation/hosted-oci-20261226.md),
+[both KVM backends](docs/validation/guest-oci-20261226.md),
+[hooks and features](docs/validation/oci-hooks-20261226.md),
+[ports, terminals and output drain](docs/validation/oci-ports-20261226.md),
+[rootless bundles](docs/validation/oci-rootless-20261226.md)
+and [shared segments](docs/validation/oci-segments-20261226.md).
+
+The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,
 the current file grants and host process restrictions have not been qualified
 for running untrusted workloads. Avoid granting host secrets or the runtime

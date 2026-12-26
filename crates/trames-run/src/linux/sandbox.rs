@@ -41,6 +41,8 @@ pub struct Sandbox {
     signal: Option<u32>,
     wake: Option<Arc<HostWake>>,
     cancel: bool,
+    // Drop the engine and its peer sockets before freeing their address.
+    _lease: Option<super::network::Lease>,
 }
 
 fn options(init: &Init) -> Result<RuntimeOptions> {
@@ -89,9 +91,10 @@ impl Sandbox {
         super::hooks::create(&record.state, &init.spec.hooks)?;
         init.spec.hooks.prestart.clear();
         init.spec.hooks.create_runtime.clear();
+        let mut net = super::network::Setup::reserve(&init)?;
         let engine = match init.launch.backend {
             Backend::Hosted => {
-                let mounts = rootfs::prepare(&init, &mut record.ports)?;
+                let mounts = rootfs::prepare(&init, &mut net)?;
                 if let Some(setup) = mounts.staging {
                     crate::kernel::hooks::run::<trames_kvm::Cpu>(
                         &setup,
@@ -103,13 +106,12 @@ impl Sandbox {
                 }
                 Engine::Hosted(Box::new(mounts.root))
             }
-            Backend::Guest => Engine::Guest(guest::Prepared::open(
-                &init,
-                &record.state,
-                cpus,
-                &mut record.ports,
-            )?),
+            Backend::Guest => {
+                Engine::Guest(guest::Prepared::open(&init, &record.state, cpus, &mut net)?)
+            }
         };
+        record.network = net.address;
+        record.ports = net.ports;
         let control = Control::bind(&dir)?;
         if let Some(path) = &init.launch.console_socket {
             super::console::attach(
@@ -135,6 +137,7 @@ impl Sandbox {
             signal: None,
             wake: None,
             cancel: false,
+            _lease: net.lease,
         })
     }
 

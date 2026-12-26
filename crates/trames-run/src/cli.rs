@@ -13,6 +13,7 @@ Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
   start ID                             Start the configured guest process
   run [-b BUNDLE] [-d] [OPTIONS] ID    Create, start and wait (or detach)
   state ID | list [-f json]            Show OCI state
+  network [-f json] ID                 Show the current virtual network attachment
   ports [-f json] ID                   List host addresses granted to a container
   exec [-d] [-t] [--cwd DIR] [-u UID:GID] [-e K=V] ID COMMAND [ARG ...]
   exec [--detach] --process FILE [--pid-file PATH] ID
@@ -25,6 +26,7 @@ Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
 Launch options:
   --backend hosted|guest               Kernel placement (default hosted)
   --network none|direct|virtual|host   Network policy (default none)
+  --segment NAME [--alias NAME]        Join a private segment with --network virtual
   -p, --publish [IP:]HOST:PORT[/PROTO] Virtual TCP or UDP (default 127.0.0.1, tcp)
   --cpus N                             Limit virtual CPU slots
   --pid-file PATH                      Atomically publish sandbox PID
@@ -116,6 +118,8 @@ impl Publish {
 pub struct Launch {
     pub backend: Backend,
     pub network: Network,
+    pub segment: Option<String>,
+    pub alias: Option<String>,
     pub publish: Vec<Publish>,
     pub cpus: Option<usize>,
     pub console_socket: Option<PathBuf>,
@@ -219,6 +223,33 @@ impl Cli {
                             _ => return Err("unknown network mode".into()),
                         }
                     }
+                    "--segment" => {
+                        launch_opt = true;
+                        let name = val()?;
+                        validate_id(&name)?;
+                        if out.launch.segment.replace(name).is_some() {
+                            return Err("duplicate segment".into());
+                        }
+                    }
+                    "--alias" => {
+                        launch_opt = true;
+                        let name = val()?.to_ascii_lowercase();
+                        if name.is_empty()
+                            || name.len() > 40
+                            || !name
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                            || matches!(name.as_str(), "host" | "localhost" | "gateway")
+                            || name
+                                .strip_prefix("env")
+                                .is_some_and(|n| n.parse::<u8>().is_ok())
+                        {
+                            return Err("invalid or reserved segment DNS name".into());
+                        }
+                        if out.launch.alias.replace(name).is_some() {
+                            return Err("duplicate alias".into());
+                        }
+                    }
                     "-p" | "--publish" if out.command != "exec" => {
                         launch_opt = true;
                         out.launch.publish.push(Publish::parse(&val()?)?);
@@ -237,7 +268,9 @@ impl Cli {
                         out.detach = flag()?
                     }
                     "-f" | "--force" if out.command == "delete" => out.force = flag()?,
-                    "-f" | "--format" if matches!(out.command.as_str(), "list" | "ports") => {
+                    "-f" | "--format"
+                        if matches!(out.command.as_str(), "list" | "ports" | "network") =>
+                    {
                         out.json = match val()?.as_str() {
                             "json" => true,
                             "table" => false,
@@ -290,6 +323,7 @@ impl Cli {
                 | "state"
                 | "list"
                 | "ports"
+                | "network"
                 | "kill"
                 | "delete"
                 | "pause"
@@ -308,6 +342,12 @@ impl Cli {
         }
         if !matches!(cmd, "create" | "run") && (launch_opt || bundle_opt && cmd != "spec") {
             return Err(format!("launch options not valid for {cmd}").into());
+        }
+        if out.launch.segment.is_some() && out.launch.network != Network::Virtual {
+            return Err("--segment requires --network virtual".into());
+        }
+        if out.launch.alias.is_some() && out.launch.segment.is_none() {
+            return Err("--alias requires --segment".into());
         }
         if !out.launch.publish.is_empty() && out.launch.network != Network::Virtual {
             return Err("--publish requires --network virtual".into());
@@ -405,6 +445,32 @@ mod tests {
             args.iter().map(|s| s.to_string()).collect(),
             &mut Log::default(),
         )
+    }
+    #[test]
+    fn segments_are_explicit_and_names_cannot_shadow_router_records() {
+        let common = ["run", "--network", "virtual", "--segment", "one", "--alias"];
+        let launch = parse(&[&common[..], &["Db", "id"]].concat())
+            .unwrap()
+            .launch;
+        assert_eq!(launch.segment.as_deref(), Some("one"));
+        assert_eq!(launch.alias.as_deref(), Some("db"));
+        for name in [
+            "",
+            "host",
+            "gateway",
+            "EnV2",
+            "localhost",
+            "x.x",
+            "../a",
+            "@db",
+            &"a".repeat(41),
+        ] {
+            assert!(parse(&[&common[..], &[name, "id"]].concat()).is_err());
+        }
+        assert!(parse(&["create", "--segment", "one", "id"]).is_err());
+        assert!(parse(&["run", "--network", "virtual", "--alias", "a", "id"]).is_err());
+        assert!(parse(&["run", "--network", "virtual", "--segment", "..", "id"]).is_err());
+        assert!(parse(&["network", "-f", "json", "id"]).unwrap().json);
     }
     #[test]
     fn literal_exec_args() {

@@ -8,7 +8,7 @@ use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
 use trames_vfs::{fuse::NativeFilesystem, Vfs};
 
 type Result<T = ()> = core::result::Result<T, Box<dyn core::error::Error>>;
-pub(super) const MAGIC: &[u8] = b"TRMESOC4";
+pub(super) const MAGIC: &[u8] = b"TRMESOC5";
 struct Sources<I> {
     devices: I,
     directories: alloc::vec::IntoIter<bool>,
@@ -30,7 +30,7 @@ impl<I: Iterator<Item = Arc<dyn NativeFilesystem>>> policy::Grants for Sources<I
 }
 
 pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions) -> Result<Launch> {
-    let (spec, directories, mut state): (Spec, Vec<bool>, Option<trames_oci::State>) =
+    let (spec, directories, mut state, node): (Spec, Vec<bool>, Option<trames_oci::State>, u8) =
         serde_json::from_slice(&transport.bytes()[MAGIC.len()..])?;
     drop(transport);
     if directories.first() != Some(&true) || directories.len() as u64 != word(59) {
@@ -44,7 +44,7 @@ pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions)
     };
     let mut v = Vfs::default();
     v.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(arena::usage().0))?;
-    super::nic::configure(&mut v)?;
+    super::nic::configure_node(&mut v, node)?;
     let policy::Mounts {
         root: mut v,
         staging,

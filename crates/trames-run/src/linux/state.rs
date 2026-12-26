@@ -68,6 +68,8 @@ pub struct Record {
     pub backend: Backend,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<crate::cli::Publish>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<super::network::Address>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub poststart: Vec<trames_oci::Hook>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -114,6 +116,7 @@ impl Record {
             owner,
             backend,
             ports: vec![],
+            network: None,
             poststart: vec![],
             poststop: vec![],
             birth: process_birth(owner)?.ok_or("missing boot process")?,

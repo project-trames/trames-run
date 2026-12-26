@@ -402,11 +402,19 @@ class Bundle(unittest.TestCase):
         self.assertEqual(self.call('run', *self.opts, self.name).stdout, b'script: a b\n')
 
     def test_control_while_blocked(self):
-        self.save('trap "exit 42" TERM; touch /tmp/ready; while :; do sleep 0.1; done')
-        self.create()
+        # Start reports admission. Neither that ACK nor another process's
+        # exit orders the shell's successful trap installation and file write.
+        (self.rootfs/'tmp/ready').unlink(missing_ok=True)
+        self.save('trap "exit 42" TERM; touch /tmp/ready; printf R; while :; do sleep 0.1; done')
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        with os.fdopen(writer, 'wb') as output:
+            self.call('create', *self.opts, '--pid-file', self.pidfile, self.name, output=output)
         self.call('start', self.name)
         self.state_is('running')
         self.call('start', self.name, code=None)
+        self.assertTrue(select.select([reader], [], [], 5)[0])
+        self.assertEqual(os.read(reader, 1), b'R')
         data = bytes(range(256)) * 512
         r = self.call('exec', '--cwd=/tmp', '-e', 'X=a b', self.name, '/bin/sh', '-ec',
                       'test "$X" = "a b"; test "$PWD" = /tmp; cat; echo done >&2; exit 17',

@@ -2,7 +2,7 @@
 //! All host offsets and access rights are fixed before the first KVM_RUN.
 //! Never reconstruct a host address from the guest's mutable control page.
 use super::{ports, Init, Result};
-use crate::cli::Publish;
+use crate::linux::network::Setup;
 use crate::linux::rootfs::Sources;
 use std::{
     io,
@@ -133,17 +133,19 @@ impl Prepared {
         init: &Init,
         state: &trames_oci::State,
         cpus: usize,
-        ports: &mut Vec<Publish>,
+        network: &mut Setup,
     ) -> Result<Self> {
         let sources = Sources::open(init)?;
-        let (gateway, published) = crate::linux::network::guest(&init.launch)?;
-        *ports = published;
+        let gateway = network.guest(&init.launch)?;
         let directories: Vec<_> = sources.grants.iter().map(|g| g.directory).collect();
-        let mut payload = b"TRMESOC4".to_vec();
+        let mut payload = b"TRMESOC5".to_vec();
         let hooks = &init.spec.hooks;
         let state = (!hooks.create_container.is_empty() || !hooks.start_container.is_empty())
             .then_some(state);
-        serde_json::to_writer(&mut payload, &(&init.spec, directories, state))?;
+        serde_json::to_writer(
+            &mut payload,
+            &(&init.spec, directories, state, network.node()),
+        )?;
         let mut devices = Vec::new();
         let (uid, gid) = sources.owner;
         for grant in sources.grants {

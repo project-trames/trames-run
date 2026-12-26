@@ -2,7 +2,7 @@
 //! The engine supplies an unpacked directory. Only the embedding grants
 //! native paths. Every destination, cwd and executable is resolved by VFS.
 use super::Init;
-use crate::{cli::Publish, kernel, Result};
+use crate::{kernel, Result};
 use std::{
     collections::VecDeque,
     ffi::CString,
@@ -130,9 +130,9 @@ impl kernel::Grants for Sources {
     }
 }
 
-pub fn prepare(init: &Init, ports: &mut Vec<Publish>) -> Result<kernel::Mounts> {
+pub fn prepare(init: &Init, network: &mut super::network::Setup) -> Result<kernel::Mounts> {
     let mut grants = Sources::open(init)?;
     let mut vfs = Vfs::default();
-    *ports = super::network::hosted(&mut vfs, &init.launch)?;
+    network.hosted(&mut vfs, &init.launch)?;
     kernel::prepare(vfs, &init.spec, &mut grants)
 }
