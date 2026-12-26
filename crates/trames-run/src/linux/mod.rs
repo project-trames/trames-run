@@ -3,8 +3,8 @@ mod console;
 mod control;
 use trames_cli_common::{signals::Signals, terminal::RawTerminal};
 mod exec;
-mod hosted;
 mod rootfs;
+mod sandbox;
 mod state;
 
 use crate::{
@@ -332,7 +332,7 @@ pub fn boot() -> Result<u8> {
     }
 }
 
-fn prepare(pipe: &UnixStream) -> Result<hosted::Sandbox> {
+fn prepare(pipe: &UnixStream) -> Result<sandbox::Sandbox> {
     let init: Init = serde_json::from_reader(pipe)?;
     init.spec.validate()?;
     let dir = Directory::open(&init.root, &init.id)?;
@@ -346,7 +346,7 @@ fn prepare(pipe: &UnixStream) -> Result<hosted::Sandbox> {
     };
     let record = Record::new(state, init.launch.backend)?;
     dir.save(&record)?;
-    let mut sandbox = hosted::Sandbox::prepare(init, dir, record)?;
+    let mut sandbox = sandbox::Sandbox::prepare(init, dir, record)?;
     sandbox.record.state.status = sandbox.record.state.status.transition(Operation::Ready)?;
     sandbox.dir.save(&sandbox.record)?;
     Ok(sandbox)

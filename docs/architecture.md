@@ -13,18 +13,18 @@
           ├── 每个容器一个独立 boot 进程
           │     ├── 已授权目录、控制 socket、stdio 或 PTY
           │     ├── Hosted KVM → 共用 Session / Linux / VFS / Net
-          │     └── Guest KVM → 同一 Rust 内核在 VM 内执行（接入中）
+          │     └── Guest KVM → 同一 Rust 内核在 VM 内执行
           └── state / start / exec / kill / pause / resume / wait / delete
 ```
 
 - **Hosted 是默认后端。** 用户指令在 KVM 上跑，宿主进程内的共用内核处理 Linux 调用。每个容器只启动本身的沙盒。并发资源按对象共享，沿用 Runtime 的 worker、HostWait、HostEvents 和进程控制通道。
-- **Guest 是显式选择的目标后端。** 复用共用内核、驻留设备和同架构硬件传输。还未接通的组合必须拒绝启动，不能回退到 Hosted 冒充 Guest。
+- **Guest 通过 `--backend guest` 选择。** 同一份 OCI 进程与挂载策略静态链接到裸机 Session。宿主为每个 vCPU 提供一个 KVM 执行线程，原控制进程使用 HostWait 等待设备、控制连接和信号。Guest 内核自行调度任务、处理缺页和维护页表，按需经磁盘窗口访问已授权句柄。尚未接通的组合会拒绝启动。
 - **自治优先。** 进程、任务、信号、文件权限、网络协议与内部资源计费由 Trames 管理。普通用户可使用已有的 KVM 设备授权。内部 UID 0 不给宿主进程提权。
 - **宿主拥有最终资源授权。** 物理内存、执行时间、文件授予、设备和外部网络由宿主约束。不能把宿主线程数解释成容器任务数，也不能把应用内存与整个沙盒占用混为一谈。
 
 ## 生命周期和失败语义
 
-1. `create` 由目录创建操作抢占一个 ID，并用文件锁保护建立和销毁。CLI 在私有通道中发送配置快照，沙盒检查 KVM、装配 VFS、资源与控制端点后才报告 `created`。此时不会按 `process.args` 查找或运行用户程序。失败回收新建资源，保留调用方提供的 bundle。
+1. `create` 由目录创建操作抢占一个 ID，并用文件锁保护建立和销毁。CLI 在私有通道中发送配置快照，沙盒检查 KVM、固定文件授权和控制端点后才报告 `created`。此时不会按 `process.args` 查找或运行用户程序。失败回收新建资源，保留调用方提供的 bundle。
 2. `start` 在原沙盒解析 Guest 的 cwd、PATH 和可执行文件，保留空参数和空环境。装载成功并进入 Session 初始化后发布 `running`。状态只由沙盒写入，短命进程的退出不会被 CLI 的迟到更新覆盖。
 3. 运行中通过 `control.sock` 传递信号、暂停和恢复请求。控制 socket 与 `control.exec` 注册在原 HostWait。后者复用共用 CLI 的流传输和 Runtime 的 HostSpawn。原 TRMEXEC1 仍可用。按需启用的 TRMEXEC2 携带进程配置，收到 Guest PID 之后才确认成功。额外进程有独立的输入输出、身份、环境、资源限额与退出状态。控制消息不参与普通访存和任务调度。
 4. 引擎发起的分离式 exec 由一个可等待的转发进程保持原连接，pid-file 记录其宿主 PID。命令未获准时不发布 PID。终端由 Guest PTY 处理行规。带 `--console-socket` 的创建通过 SCM_RIGHTS 发出宿主 PTY 主端，宿主从端使用 raw 模式。普通前台 CLI 退出后恢复调用方终端。
@@ -36,7 +36,7 @@
 - 支持解包目录、只读 rootfs、目录与普通文件 bind、按声明顺序装配的 proc、sysfs、tmpfs、devpts、mqueue 与 cgroup2。路径通过 Guest VFS 解析，宿主 bind 来源必须由调用方明确授权。打开来源时通过 openat2 禁止魔术链接，先检查类型，再向 VFS 交付独立文件句柄。单文件挂载只持有该 inode，不授予其父目录。
 - 支持数字 UID、GID、附加组、umask、五组 capability 掩码、noNewPrivileges、hostname、domainname、cwd、argv、env 和终端初始尺寸。未给 capabilities 时默认空集。process.rlimits 按共用内核的 prlimit 策略整组校验，支持内核已有的可写资源。虚拟设备名单和访问规则在 VFS 内生效，Guest cgroup BPF 可以继续收紧权限。
 - 在 Guest cgroup v2 子树应用 pids.limit、CPU quota/period 和 memory.limit。总内存上限也传给 Runtime 的内存预算。未指定内存时沿用 host-managed 模式。CPU 槽从宿主可用并发度及额度确定，也可传 `--cpus`。
-- 缺省网络为 `none`，使用独立虚拟网络的回环模式。`virtual` 使用本地虚拟网络和出站授权，`direct` 使用原生出站模式，`host` 需要显式选择。协议实现由共享的 trames-net 决定。
+- 缺省网络为 `none`，使用独立虚拟网络的回环模式。Guest 目前只开放此模式。Hosted 的 `virtual` 使用本地虚拟网络和出站授权，`direct` 使用原生出站模式，`host` 需要显式选择。协议实现由共享的 trames-net 决定。
 - linux.cgroupsPath 在每个沙盒内解析并逐级建立。启用 cgroup 命名空间时，进程看到自己的子树。sysctl、OOM 分值、CPU shares 和 cpuset 均交给共享内核。Guest 不提供额外的交换空间。
 - OCI seccomp 按实际执行架构编译成经典 BPF，经共用内核验证后装到初始进程，随 fork 继承。支持无条件规则、64 位比较与掩码，以及 ALLOW、ERRNO、TRAP 和 KILL 类动作。重叠规则优先采用约束最严的动作。ABI 编号表由 scripts/syscalls.py 从 linux-raw-sys 0.12.1 的 Linux UAPI 常量生成。宿主进程的安全策略独立管理。
 - 需要具名 AppArmor 或通知监听器的配置会被拒绝。不支持的安全配置或外部命名空间引用必须报告错误。当前仅验证受信任工作负载。目录授权与宿主 no_new_privs 不能单独作为多租户安全边界。
@@ -44,6 +44,6 @@
 ## 后续交付
 
 1. 完善容器资源限制、宿主授权、hooks、seccomp和故障恢复。
-2. 将 Guest 驻留执行接入相同的生命周期并验证实际后端。按同机、同架构、相同负载比较固定驻留、首次执行、回收和内部交接开销。
+2. 扩展长时间、多容器和真实服务负载下的驻留、回收与延迟测量。
 3. 继续验证 Docker 和 Podman 的终端和资源统计。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。端口发布、DNS、宿主限额与统计分别验收。
 4. 按授权接入 GPU。专用 containerd shim 与 Kubernetes 多容器 Pod 共享沙盒后续单独验证。保留各容器独立根目录、PID 语义和子组额度。

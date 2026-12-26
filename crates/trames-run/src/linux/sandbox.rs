@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod guest;
 use super::{
     control::{self, Control},
     rootfs,
@@ -19,12 +20,17 @@ use trames_session::{MemoryLimits, ProcessPolicy, Runtime, RuntimeOptions};
 
 use trames_vfs::{ConsoleIo, ConsoleStream, NativeConsole, Vfs};
 
+enum Engine {
+    Hosted(Box<Vfs>),
+    Guest(guest::Prepared),
+}
 pub struct Sandbox {
     pub dir: Directory,
     pub record: Record,
     init: Init,
-    vfs: Option<Vfs>,
+    engine: Option<Engine>,
     policy: ProcessPolicy,
+    cpus: usize,
     control: Control,
     start: Option<UnixStream>,
     exec: Option<Server>,
@@ -38,9 +44,6 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn prepare(init: Init, dir: Directory, record: Record) -> Result<Self> {
-        if init.launch.backend != Backend::Hosted {
-            return Err("Guest KVM backend is not available in this build".into());
-        }
         let hooks = &init.spec.hooks;
         if [
             &hooks.create_runtime,
@@ -66,7 +69,25 @@ impl Sandbox {
             return Err("requested CPUs exceed KVM capability".into());
         }
         let policy = crate::kernel::process_policy(&init.spec)?;
-        let vfs = rootfs::prepare(&init)?;
+        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let cap = init
+            .spec
+            .linux
+            .resources
+            .cpu
+            .quota
+            .filter(|&q| q > 0)
+            .map(|q| {
+                (q as u64).div_ceil(init.spec.linux.resources.cpu.period.unwrap_or(100000)) as usize
+            });
+        let cpus = init
+            .launch
+            .cpus
+            .unwrap_or_else(|| available.min(cap.unwrap_or(available)));
+        let engine = match init.launch.backend {
+            Backend::Hosted => Engine::Hosted(Box::new(rootfs::prepare(&init)?)),
+            Backend::Guest => Engine::Guest(guest::Prepared::open(&init, cpus)?),
+        };
         let control = Control::bind(&dir)?;
         if let Some(path) = &init.launch.console_socket {
             super::console::attach(
@@ -79,7 +100,8 @@ impl Sandbox {
             init,
             dir,
             record,
-            vfs: Some(vfs),
+            engine: Some(engine),
+            cpus,
             policy,
             control,
             exec: None,
@@ -144,15 +166,27 @@ impl Sandbox {
         Ok(())
     }
 
+    fn started(&mut self) -> io::Result<()> {
+        self.transition(Operation::Start)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if let Some(peer) = self.start.take() {
+            let _ = control::reply(&peer, Ok(()));
+        }
+        Ok(())
+    }
     fn execute(&mut self) -> Result<u8> {
+        self.signals = Some(Signals::install()?);
+        let mut vfs = match self.engine.take().ok_or("already started")? {
+            Engine::Guest(prepared) => return guest::execute(self, prepared),
+            Engine::Hosted(vfs) => *vfs,
+        };
         let p = self
             .init
             .spec
             .process
             .as_ref()
             .ok_or("no process specified in config.json")?;
-        let mut vfs = self.vfs.take().ok_or("already started")?;
-        self.signals = Some(Signals::install()?);
+
         let (file, argv) = crate::kernel::process(&mut vfs, p)?;
         let limits = &self.init.spec.linux.resources;
         let total = limits.memory.limit.filter(|&n| n > 0).map(|n| n as usize);
@@ -162,17 +196,7 @@ impl Sandbox {
         };
         let mut runtime =
             Runtime::<trames_kvm::Cpu>::load_file_with_options(file, &argv, &p.env, vfs, options)?;
-        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let cap = limits
-            .cpu
-            .quota
-            .filter(|&q| q > 0)
-            .map(|q| (q as u64).div_ceil(limits.cpu.period.unwrap_or(100000)) as usize);
-        runtime.cpu_count = self
-            .init
-            .launch
-            .cpus
-            .unwrap_or_else(|| available.min(cap.unwrap_or(available)));
+        runtime.cpu_count = self.cpus;
         if p.terminal {
             let mut terminal = trames_session::Terminal::default();
             if let Some(s) = p.console_size {
@@ -214,12 +238,7 @@ impl Sandbox {
 
 impl GuestOutput for Sandbox {
     fn initialize(&mut self, _: &mut Vfs) -> io::Result<()> {
-        self.transition(Operation::Start)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        if let Some(peer) = self.start.take() {
-            let _ = control::reply(&peer, Ok(()));
-        }
-        Ok(())
+        self.started()
     }
     fn host_memory_source(
         &self,

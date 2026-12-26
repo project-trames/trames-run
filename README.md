@@ -8,7 +8,7 @@
   An OCI bundle runtime for Linux, powered by KVM and the Trames Rust kernel.
 </p>
 
-**Experimental.** The default Hosted backend runs a matching Linux userland on
+**Experimental.** Hosted (default) and Guest run a matching Linux userland on
 `amd64` or `aarch64`. The caller supplies a trusted, unpacked OCI bundle and
 access to `/dev/kvm`. There is no privileged daemon or host namespace setup
 in the basic path. Image distribution, layer assembly and builds belong to the
@@ -28,9 +28,21 @@ case "$(uname -m)" in
   aarch64) arch=aarch64 ;;
   *) exit 1 ;;
 esac
+rustup component add llvm-tools-preview
+case "$arch" in
+  amd64) rustup target add x86_64-unknown-none ;;
+  aarch64) rustup target add aarch64-unknown-none-softfloat ;;
+esac
 python3 runtime/scripts/build-guest-cli.py --arch "$arch"
+python3 scripts/build-guest.py --arch "$arch"
 cargo build --locked --release
 ```
+
+The last Python step links the Rust kernel, inspects the freestanding image,
+and packs its initialized pages. Rebuild it when the Runtime pin, OCI model,
+kernel policy, or guest entry changes. Both backends travel in one binary.
+The default image supports up to 64 vCPUs and 4 GiB of demand-paged RAM.
+Use `--max-cpus` and `--memory-mib` at image build time to change its capacity.
 
 ## Run an unpacked bundle
 
@@ -42,7 +54,14 @@ runs `/bin/sh` with a private guest network. Change `process.args` in
 bin="$PWD/target/release/trames-run"
 "$bin" spec --bundle bundle
 printf 'id; uname -m; echo $$\n' | "$bin" run --bundle bundle alpine
+printf 'id; uname -m; echo $$\n' | "$bin" run --backend guest --cpus 2 --bundle bundle alpine
 ```
+
+Hosted runs guest instructions on KVM with the shared Rust kernel in the
+sandbox process. Guest runs that kernel inside the VM and uses device queues
+for granted file handles, stdio and control. Choose the backend at create or
+run time. Both support a private loopback network. A request for an unavailable
+transport fails explicitly.
 
 For split lifecycle commands, keep the original standard streams attached
 to the workload. Redirect them at creation when running a background job.
@@ -87,11 +106,15 @@ python3 tests/engine.py --engine podman --runtime trames-run --image localhost/t
 
 ```sh
 cargo test --workspace --locked
-python3 tests/bundle.py --binary target/release/trames-run --rootfs bundle/rootfs
+for backend in hosted guest; do
+  python3 tests/bundle.py --binary target/release/trames-run --rootfs bundle/rootfs --backend "$backend"
+done
+python3 tests/residency.py --binary target/release/trames-run --rootfs bundle/rootfs
 ```
 
 See [architecture and limits](docs/architecture.md) and the
-[hardware results](docs/validation/hosted-oci-20261226.md). The OCI v1.2 target
+[Hosted results](docs/validation/hosted-oci-20261226.md) and
+[dual-backend results](docs/validation/guest-oci-20261226.md). The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,
 the current file grants and host process restrictions have not been qualified
 for running untrusted workloads. Avoid granting host secrets or the runtime

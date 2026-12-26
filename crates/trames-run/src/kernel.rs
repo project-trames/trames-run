@@ -2,6 +2,7 @@
 //! One OCI policy implementation for the Hosted and freestanding Session.
 //! Neither host file names nor host syscalls confer authority here. Each
 //! attachment consumes a previously opened capability in declaration order.
+#![cfg_attr(target_os = "none", no_std)]
 extern crate alloc;
 use self::alloc::{
     borrow::ToOwned,

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import time
 import unittest
 
 
@@ -353,6 +354,69 @@ class Bundle(unittest.TestCase):
         self.spec['process']['rlimits'][0]['hard'] = 12
         self.save()
         self.create(code=None)
+
+    def test_tmpfs_page_reuse(self):
+        self.spec['mounts'].append({'source': 'tmpfs', 'type': 'tmpfs',
+                                     'destination': '/work', 'options': ['size=32m']})
+        # A partial EOF page, exact page boundaries and bytes that change
+        # on every pass expose stale reads after discard and reuse.
+        self.save('cd /work; for i in 1 2 3; do '
+                  'head -c 4198400 >file; '
+                  'exec 3<file; rm file; cat <&3; exec 3<&-; done; '
+                  'cat >tail; cat tail')
+        data = b''.join(bytes((n,))*4096*1025 for n in (17, 0, 187)) + b'abc\x00xyz'
+        r = self.call('run', *self.opts, self.name, data=data)
+        self.assertEqual(len(r.stdout), len(data))
+        self.assertTrue(r.stdout == data)
+
+    def test_pause_and_kill_busy_init(self):
+        progress = self.rootfs / 'tmp/progress'
+        self.save('exec 3>/tmp/progress; while :; do printf x >&3; done')
+        self.create()
+        self.call('start', self.name)
+
+        def advance(after):
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                if progress.exists() and progress.stat().st_size > after:
+                    return
+                time.sleep(.01)
+            self.fail(('no writes from init', self.log.read_bytes()))
+
+        advance(0)
+        self.call('pause', self.name)
+        size = progress.stat().st_size
+        time.sleep(.1)
+        self.assertEqual(progress.stat().st_size, size)
+        self.call('resume', self.name)
+        advance(size)
+        self.call('pause', self.name)
+        self.call('kill', self.name, 'KILL')
+        self.assertEqual(self.call('wait', self.name).stdout, b'137\n')
+        self.state_is('stopped')
+
+    def test_directory_grant_lifetime(self):
+        old = self.base / 'pinned'
+        current = self.base / 'shared'
+        current.mkdir()
+        (current / 'config').write_text('original\n')
+        self.spec['mounts'].append({'source': str(current), 'destination': '/mnt',
+                                     'options': ['bind', 'rw']})
+        self.save('cd /mnt; exec 3<config; rm config; mkdir -p sub/tree; '
+                  'cat <&3 >sub/tree/file; ln sub/tree/file sub/hard; '
+                  'ln -s tree/file sub/sym; mv sub renamed; '
+                  'test "$(cat renamed/sym)" = original; '
+                  'test "$(ls renamed | wc -l)" = 3; echo new >>renamed/hard')
+        self.create()
+        current.rename(old)
+        current.mkdir()
+        (current / 'config').write_text('replacement')
+        self.call('start', self.name)
+        self.assertEqual(self.call('wait', self.name).stdout, b'0\n', self.log.read_bytes())
+        self.assertEqual((old / 'renamed/tree/file').read_text(), 'original\nnew\n')
+        self.assertTrue(os.path.samefile(old / 'renamed/hard', old / 'renamed/tree/file'))
+        self.assertEqual((current / 'config').read_text(), 'replacement')
+        self.assertFalse((current / 'renamed').exists())
 
     def test_pinned_regular_bind(self):
         original = self.base / 'config'
