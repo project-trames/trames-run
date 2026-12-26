@@ -2,6 +2,8 @@
 #![recursion_limit = "1024"]
 mod cli;
 #[cfg(target_os = "linux")]
+mod kernel;
+#[cfg(target_os = "linux")]
 mod linux;
 
 use std::io::Write;

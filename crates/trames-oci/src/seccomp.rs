@@ -2,8 +2,8 @@
 //! Translate an OCI profile to classic BPF for the selected guest ABI.
 //! No native syscalls or host seccomp state are involved.
 use crate::Result;
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

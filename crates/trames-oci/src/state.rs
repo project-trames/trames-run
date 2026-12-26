@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Annotations, Result};
+use alloc::{format, string::String};
 use serde::{Deserialize, Serialize};
 
 /// Also used as a single directory component on the Linux host.

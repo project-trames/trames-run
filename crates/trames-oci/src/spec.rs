@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::{Result, OCI_VERSION};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 pub type Annotations = BTreeMap<String, String>;
 

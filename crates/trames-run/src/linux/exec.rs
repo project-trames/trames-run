@@ -2,9 +2,10 @@
 //! Engine exec uses one already connected stream and one waitable transport
 //! process per detached command. PID 1 and the session scheduler stay in place.
 use super::{
-    control, rootfs,
+    control,
     state::{self, Directory},
 };
+use crate::kernel::Context;
 use crate::{cli::Cli, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,60 +22,12 @@ use trames_cli_common::{
     terminal::window_size,
 };
 use trames_host::exec::{self as transport, Admission, Request, ADMIT_MAGIC, LIMIT};
-use trames_linux::{HostAttributes, HostSpawn};
 use trames_oci::{Operation, Process};
-
-#[derive(Serialize, Deserialize)]
-enum Context {
-    Inherit,
-    Numeric(u32, Option<u32>, Option<String>),
-    Process(Box<Process>),
-}
 
 #[derive(Serialize, Deserialize)]
 struct Start {
     admission: Admission,
     console_socket: Option<PathBuf>,
-}
-
-pub(super) fn configure(context: serde_json::Value, launch: &mut HostSpawn) -> Result {
-    let context: Context = serde_json::from_value(context)?;
-    match context {
-        Context::Inherit => (),
-        Context::Numeric(uid, gid, cwd) => {
-            let gid = gid.unwrap_or(launch.vfs.credentials.egid);
-            if uid == u32::MAX || gid == u32::MAX {
-                return Err("invalid numeric identity".into());
-            }
-            transport::set_identity(&mut launch.vfs, uid, gid);
-            if let Some(cwd) = cwd {
-                launch.vfs.chdir(cwd.as_bytes())?;
-            }
-        }
-        Context::Process(mut p) => {
-            // Only argv travels in the common launch envelope. The OCI
-            // environment replaces the init environment, even when empty.
-            p.args = launch
-                .argv
-                .iter()
-                .map(|a| String::from_utf8(a.clone()))
-                .collect::<std::result::Result<_, _>>()?;
-            p.validate()?;
-            rootfs::apply_process(&mut launch.vfs, &p)?;
-            launch.environment = p.env.into_iter().map(String::into_bytes).collect();
-            let mut attrs = HostAttributes {
-                oom_score_adj: p.oom_score_adj,
-                ..Default::default()
-            };
-            for limit in p.rlimits {
-                attrs
-                    .limits
-                    .push((limit.resource()?, (limit.soft, limit.hard)));
-            }
-            launch.process.set_attributes(attrs)?;
-        }
-    }
-    Ok(())
 }
 
 fn start(cli: &mut Cli) -> Result<Start> {
