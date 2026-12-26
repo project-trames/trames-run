@@ -28,7 +28,7 @@ def stats(pid):
     return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
 
 
-def sample(binary, base, backend, cpus, size, idle):
+def sample(binary, base, backend, cpus, size, idle, cycles):
     root = base / 'state'
     name = f'sample-{backend}'
     cli = [str(binary), '--root', str(root)]
@@ -70,14 +70,17 @@ def sample(binary, base, backend, cpus, size, idle):
             if result != b'exec':
                 raise RuntimeError(result)
             path = '/work/file'
-            call('exec', name, '/bin/dd', 'if=/dev/zero', f'of={path}', 'bs=65536', f'count={size*16}')
-            length = int(call('exec', name, '/bin/sh', '-ec', f'wc -c < {path}'))
-            if length != size * 1024 * 1024:
-                raise RuntimeError(length)
-            filled = memory(pid)
-            call('exec', name, '/bin/rm', path)
-            time.sleep(.3)
-            released = memory(pid)
+            history = []
+            for _ in range(cycles):
+                call('exec', name, '/bin/dd', 'if=/dev/zero', f'of={path}', 'bs=65536', f'count={size*16}')
+                length = int(call('exec', name, '/bin/sh', '-ec', f'wc -c < {path}'))
+                if length != size * 1024 * 1024:
+                    raise RuntimeError(length)
+                filled = memory(pid)
+                call('exec', name, '/bin/rm', path)
+                time.sleep(.3)
+                released = memory(pid)
+                history.append(dict(filled=filled['pss_kib'], released=released['pss_kib']))
             call('kill', name, 'KILL')
             if call('wait', name) != b'137\n':
                 raise RuntimeError('bad exit status')
@@ -87,6 +90,8 @@ def sample(binary, base, backend, cpus, size, idle):
                exec_ms=1000*latency, idle_cpu_pct=cpu)
     for phase, current in [('created', init), ('idle', baseline), ('filled', filled), ('released', released)]:
         row.update({phase+'_'+k:v for k,v in current.items()})
+    if cycles > 1:
+        row["cycle_pss_kib"] = history
     return row
 
 
@@ -98,8 +103,10 @@ def main():
     parser.add_argument('--rounds', type=int, default=5)
     parser.add_argument('--mib', type=int, default=32)
     parser.add_argument('--idle', type=float, default=1.)
+    parser.add_argument('--cycles', type=int, default=1,
+                        help='repeat fill and unlink on each sandbox, reporting per-cycle PSS and final medians')
     args = parser.parse_args()
-    if min(args.cpus, args.rounds, args.mib, args.idle) <= 0:
+    if min(args.cpus, args.rounds, args.mib, args.idle, args.cycles) <= 0:
         parser.error('sample parameters must be positive')
     binary = args.binary.resolve()
     results = []
@@ -115,9 +122,9 @@ def main():
         path.write_text(json.dumps(cfg))
         for i in range(args.rounds):
             for backend in ['hosted', 'guest'][::(-1 if i % 2 else 1)]:
-                results.append(sample(binary, base, backend, args.cpus, args.mib, args.idle))
+                results.append(sample(binary, base, backend, args.cpus, args.mib, args.idle, args.cycles))
     medians = {b: {k:round(statistics.median(r[k] for r in results if r['backend']==b), 3)
-                   for k in results[0] if k!='backend'} for b in ('hosted', 'guest')}
+                   for k in results[0] if k not in ('backend','cycle_pss_kib')} for b in ('hosted', 'guest')}
     print(json.dumps(dict(arch={"x86_64": "amd64"}.get(platform.machine(), platform.machine()), kernel=platform.release(), cpus=args.cpus,
                           mib=args.mib, idle_seconds=args.idle, medians=medians, results=results),
                      indent=2))

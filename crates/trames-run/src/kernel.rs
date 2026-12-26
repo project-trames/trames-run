@@ -75,6 +75,10 @@ pub enum Context {
 
 pub fn configure(context: serde_json::Value, launch: &mut HostSpawn) -> Result {
     let context: Context = serde_json::from_value(context)?;
+    let mut attrs = HostAttributes {
+        external_parent: true,
+        ..Default::default()
+    };
     match context {
         Context::Inherit => (),
         Context::Numeric(uid, gid, cwd) => {
@@ -100,18 +104,15 @@ pub fn configure(context: serde_json::Value, launch: &mut HostSpawn) -> Result {
             p.validate()?;
             apply_process(&mut launch.vfs, &p)?;
             launch.environment = p.env.into_iter().map(String::into_bytes).collect();
-            let mut attrs = HostAttributes {
-                oom_score_adj: p.oom_score_adj,
-                ..Default::default()
-            };
+            attrs.oom_score_adj = p.oom_score_adj;
             for limit in p.rlimits {
                 attrs
                     .limits
                     .push((limit.resource()?, (limit.soft, limit.hard)));
             }
-            launch.process.set_attributes(attrs)?;
         }
     }
+    launch.process.set_attributes(attrs)?;
     Ok(())
 }
 

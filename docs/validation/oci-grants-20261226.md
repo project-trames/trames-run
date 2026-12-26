@@ -122,4 +122,4 @@ The median CPU tick delta in the short idle windows was zero for both
 backends. This gives no bound on long-term CPU use or throughput.
 
 A separate CPython workload exposed an unsupported shared mapping on
-Hosted while opening a SQLite WAL index. It is outside the Alpine results.
+Hosted while opening a SQLite WAL index. The [next release build](oci-database-20261226.md) fixes this and covers the database handoff.

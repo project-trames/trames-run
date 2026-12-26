@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -15,9 +16,15 @@ import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+# An engine can register this path alongside the ordinary Hosted default.
+# The sibling executable handles the command and all OCI argument parsing.
+GUEST_LAUNCHER = b'''#!/bin/sh
+exec "${0%/*}/trames-run" --backend guest "$@"
+'''
 FILES = [
     'LICENSE', 'README.md', 'AGENTS.md', 'AGENT-CONSENT.md', 'runtime-version.json',
     'runtime/THIRD_PARTY_NOTICES.txt', 'runtime/docs/security/dependencies.md',
+    'runtime/third-party/licenses.json',
     'runtime/crates/trames-native/upstream/musl-1.2.5/COPYRIGHT',
     'runtime/crates/trames-native/upstream/bionic-android13/NOTICE.txt',
     'runtime/crates/trames-wayland/data/COPYING.xkeyboard-config',
@@ -51,6 +58,7 @@ def package(binary, output):
     pin = json.loads((ROOT / 'runtime-version.json').read_bytes())
     metadata = {
         'arch': arch, 'os': 'linux', 'binary_sha256': digest(executable),
+        'guest_launcher_sha256': digest(GUEST_LAUNCHER),
         'guest_image_sha256': digest(image), 'runtime_revision': pin['revision'],
         'checkout': git('rev-parse', 'HEAD'),
         'modified': bool(git('status', '--porcelain', '--untracked-files=no')),
@@ -69,9 +77,17 @@ def package(binary, output):
                     tar.addfile(info, io.BytesIO(data))
 
                 add('bin/trames-run', executable, 0o755)
+                add('bin/trames-run-guest', GUEST_LAUNCHER, 0o755)
                 add('manifest.json', (json.dumps(metadata, indent=2) + '\n').encode())
+                # Shared kernel design and historical evidence live in the
+                # pinned repository. Keep their links useful outside Git.
+                repo = pin['repository'].removesuffix('.git')
+                docs = f"{repo}/blob/{pin['revision']}/docs/".encode()
                 for file in FILES + sorted(git('ls-files', 'docs').splitlines()):
-                    add(file, (ROOT / file).read_bytes())
+                    data = (ROOT / file).read_bytes()
+                    if file.endswith('.md') and not file.startswith('runtime/'):
+                        data = re.sub(rb'\]\((?:\.\./)*runtime/docs/', b'](' + docs, data)
+                    add(file, data)
         checksum = digest(path.read_bytes()) + '  ' + dest.name + '\n'
         sidecar = Path(work) / (dest.name + '.sha256')
         sidecar.write_text(checksum)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Compile-time OCI features. Host availability is checked on create.
 use serde_json::{json, Value};
-pub(crate) fn document() -> Value {
+pub(crate) fn document(backend: crate::cli::Backend) -> Value {
     json!({
         "ociVersionMin":"1.0.0",
         "ociVersionMax":trames_oci::OCI_VERSION,
@@ -27,7 +27,7 @@ pub(crate) fn document() -> Value {
         "annotations":{
             "org.trames.runtime.version":env!("CARGO_PKG_VERSION"),
             "org.trames.runtime.backends":"hosted,guest",
-            "org.trames.runtime.default":"hosted",
+            "org.trames.runtime.default":backend,
             "org.trames.runtime.cgroups":"guest"
         }
     })

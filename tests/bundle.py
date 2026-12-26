@@ -86,6 +86,24 @@ class Bundle(unittest.TestCase):
             self.assertNotIn('pid', info)
         return info
 
+    def test_engine_backend_is_a_creation_default(self):
+        prefix = ['--backend', options.backend]
+        other = ['--backend', 'guest' if options.backend == 'hosted' else 'hosted']
+        info = json.loads(self.call(*prefix, 'features').stdout)
+        self.assertEqual(info['annotations']['org.trames.runtime.default'], options.backend)
+        self.save('echo running; exec sleep 120')
+        with self.log.open('wb') as output:
+            self.call(*prefix, 'create', '-b', self.bundle, '--cpus', str(options.cpus),
+                      '--pid-file', self.pidfile, self.name, output=output)
+        saved = self.state / self.name / 'state.json'
+        self.assertEqual(json.loads(saved.read_bytes())['backend'], options.backend)
+        self.call(*other, 'start', self.name)
+        self.assertEqual(json.loads(self.call(*other, 'state', self.name).stdout)['status'], 'running')
+        echoed = self.call(*prefix, 'exec', self.name, '/bin/echo', 'create', 'run', '--backend')
+        self.assertEqual(echoed.stdout, b'create run --backend\n')
+        self.assertEqual(json.loads(saved.read_bytes())['backend'], options.backend)
+        self.call(*other, 'delete', '-f', self.name)
+
     def test_features_and_runtime_hooks(self):
         features = json.loads(self.call('features').stdout)
         self.assertEqual(features['ociVersionMax'], '1.2.0')
@@ -398,7 +416,7 @@ class Bundle(unittest.TestCase):
         self.assertEqual(len(rows), 3, rows)
         user = rows[2].split()
         self.assertEqual(user[0], str(pids[1]))
-        self.assertEqual(user[2:5], ['51','54','1'], rows)
+        self.assertEqual(user[1:5], ['0','51','54','1'], rows)
         self.assertIn('sleep', rows[2])
         second = query('stats')
         self.assertEqual(second['processes'], 2)
@@ -536,6 +554,48 @@ class Bundle(unittest.TestCase):
         self.call('kill', self.name, 'SIGTERM')
         self.assertEqual(self.call('wait', self.name).stdout, b'42\n')
         self.state_is('stopped')
+
+    def test_exec_is_reaped_without_workload_wait(self):
+        # PID 1 deliberately never calls wait. One additional task fits.
+        self.spec['linux']['resources'] = {'pids': {'limit': 2}}
+        self.spec['process']['args'] = ['/bin/sleep', '90']
+        self.save()
+        self.create()
+        self.call('start', self.name)
+        command = ['/bin/sh', '-ec', 'echo "$PPID"; exit 23']
+        path = self.base / 'outside.json'
+        path.write_text(json.dumps(dict(self.spec['process'], args=command)))
+        for args in [(self.name, *command), ('-u', '0:0', self.name, *command),
+                     ('--process', path, self.name)]:
+            result = self.call('exec', *args, code=23)
+            self.assertEqual(result.stdout, b'0\n')
+            self.assertEqual(json.loads(self.call('ps','-f','json',self.name).stdout), [1])
+        self.call('exec', self.name, '/bin/sh', '-c', 'kill -TERM $$', code=143)
+        for _ in range(12):
+            self.call('exec', self.name, '/bin/true')
+        self.assertEqual(json.loads(self.call('ps','-f','json',self.name).stdout), [1])
+        stats = json.loads(self.call('stats','-f','json',self.name).stdout)
+        self.assertEqual((stats['processes'], stats['threads']), (1, 1))
+
+    def test_exec_children_keep_their_guest_wait_status(self):
+        self.spec['process']['args'] = ['/bin/sleep', '90']
+        self.save()
+        self.create()
+        self.call('start', self.name)
+        # Only the outer command belongs to the external caller.
+        command = '(exit 31) & child=$!; wait "$child"; echo "$?"; exit 19'
+        result = self.call('exec', self.name, '/bin/sh', '-c', command, code=19)
+        self.assertEqual(result.stdout, b'31\n')
+        with self.log.open('ab') as log:
+            self.call('exec', '-d', self.name, '/bin/sh', '-ec',
+                      'echo done >/tmp/exec-finished', output=log)
+        deadline = time.monotonic() + 5
+        while True:
+            pids = json.loads(self.call('ps','-f','json',self.name).stdout)
+            if pids == [1] and (self.rootfs / 'tmp/exec-finished').exists():
+                break
+            self.assertLess(time.monotonic(), deadline, pids)
+            time.sleep(.02)
 
     def test_exec_process_attributes_and_failed_admission(self):
         self.spec['process']['env'].append('INIT_ONLY=secret')

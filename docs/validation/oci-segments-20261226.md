@@ -16,7 +16,7 @@ explicit read-only resolver config pointing to the Trames DNS service.
 
 | Host | Client and server | IPv4 | IPv6 |
 | --- | --- | --- | --- |
-| Linux arm64 | Hosted to Hosted, Guest to Hosted, Hosted to Guest, Guest to Guest | 4/4 | 4/4 |
+| Linux aarch64 | Hosted to Hosted, Guest to Hosted, Hosted to Guest, Guest to Guest | 4/4 | 4/4 |
 | Linux amd64 | Hosted to Hosted, Guest to Hosted, Hosted to Guest, Guest to Guest | 4/4 | 4/4 |
 
 In each pairing the client occupied node 2, then a server at node 3
@@ -45,11 +45,11 @@ the freestanding link and instruction checks. The portable workspace
 passed 13 tests. Linux cross builds and both Linux CLI lint runs passed.
 
 The 30-case bundle suite covered Hosted with two vCPUs and Guest with
-one, two and six vCPUs on each architecture. The first arm64 Hosted
+one, two and six vCPUs on each architecture. The first aarch64 Hosted
 run had one failure in `test_control_while_blocked`. The test assumed
 that a later exec completing meant PID 1 had already created its readiness
 file. In a 50-run probe the file appeared 2 and 9 ms later on two runs.
 The test now waits for a byte from the original shell after the trap and
 file write. With the explicit handshake the affected case passed 50 times
-per backend on arm64 and 20 times per backend on amd64. This change
+per backend on aarch64 and 20 times per backend on amd64. This change
 affects only the test fixture.

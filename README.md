@@ -90,8 +90,10 @@ python3 scripts/package.py --binary target/release/trames-run
 The manifest identifies the packaging checkout and records hashes of the
 executable and guest image. Use binaries built from that checkout. The
 default timestamp is the commit time. Set `SOURCE_DATE_EPOCH` to override it.
-The archive contains the CLI, documentation and notices. A dynamically
-linked build still requires its usual Linux loader and libraries.
+The archive includes the CLI, Guest launcher, product documentation,
+notices and dependency license inventory. Links to the shared kernel's
+design and validation records point to that specific Runtime revision.
+A dynamically linked build still requires its usual Linux loader and libraries.
 
 ## Run an unpacked bundle
 
@@ -139,6 +141,11 @@ replaces the initial one. For a simple command, use `exec -u 1000:1000 --cwd /tm
 and `--env KEY=value` before the ID. A detached exec publishes a waitable relay
 PID only after the common kernel has admitted the command. A detached terminal
 also requires a console socket.
+
+An OCI exec has a parent outside the container and sees PPID 0. Its caller
+receives the exit status. Even a PID 1 that never waits can run repeated
+execs without accumulating their zombies. A workload remains responsible
+for its own children and for any orphans it adopts.
 
 ### Observe and signal the workload
 
@@ -273,7 +280,37 @@ When mounting a file or directory below a read-only root, include the mount
 point in the bundle or make the parent a writable guest mount first. Creating
 a missing target on a read-only filesystem fails.
 
+## Persist an application database
+
+Grant a writable directory for the database, WAL and shared index together.
+A read-only bind can supply the application code. Within the sandbox,
+processes opened through `exec` share the same file pages and record locks.
+Separate sandboxes, separate grants and host writers have independent
+caches and locks. Close the database and stop its sandbox before handing
+the directory to another sandbox. Avoid external writes and truncation
+while a file is mapped.
+
+With a trusted Linux rootfs containing Python 3.11 or newer, the standard
+`sqlite3` and `mmap` modules, and existing `/opt` and `/tmp` directories,
+run the following from the source checkout. Use `--python` to select the
+interpreter path inside that rootfs. Omit `--rootless` to use the default
+identity configuration.
+
+```sh
+python3 tests/database.py --binary "$bin" --rootfs path/to/python-rootfs --rootless
+```
+
+The test runs Hosted, Guest and Hosted in turn with one temporary volume.
+Each writer commits 128 records. A concurrent exec reads only committed
+rows and attempts a conflicting write. The test checks rollback, shared
+file sync and database integrity after each handoff.
+
 ## Engine smoke tests
+
+See [engine registration](docs/engines.md) for the two package entry
+points. `bin/trames-run` defaults to Hosted. The optional
+`bin/trames-run-guest` shell launcher selects Guest for new containers.
+It requires `/bin/sh`. Keep the two files together.
 
 For an isolated test engine with the runtime already registered, use a trusted
 local Alpine image and the engine's default seccomp profile. The test requires
@@ -307,7 +344,9 @@ rustc --target "$target" --edition=2021 -O tests/network.rs -o target/service
 python3 tests/network.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
 python3 tests/segment.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
 python3 tests/segment.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service --ipv6
+python3 tests/exec_lifetime.py --binary target/release/trames-run --rootfs bundle/rootfs
 python3 tests/residency.py --binary target/release/trames-run --rootfs bundle/rootfs
+python3 tests/residency.py --binary target/release/trames-run --rootfs bundle/rootfs --rounds 1 --cycles 24
 python3 tests/services.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
 ```
 
@@ -319,8 +358,9 @@ for [Hosted](docs/validation/hosted-oci-20261226.md),
 [rootless bundles](docs/validation/oci-rootless-20261226.md),
 [shared segments](docs/validation/oci-segments-20261226.md),
 [process inspection and signals](docs/validation/oci-inspection-20261226.md),
-[resource placement](docs/validation/oci-resources-20261226.md)
-and [concurrent creation and host checks](docs/validation/oci-grants-20261226.md).
+[resource placement](docs/validation/oci-resources-20261226.md),
+[concurrent creation and host checks](docs/validation/oci-grants-20261226.md)
+and [SQLite, engine entry points and release memory measurements](docs/validation/oci-database-20261226.md).
 
 The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,

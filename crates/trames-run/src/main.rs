@@ -46,7 +46,10 @@ fn run(log: &mut cli::Log) -> Result<u8> {
             trames_oci::OCI_VERSION
         ),
         "spec" => cli.write_spec()?,
-        "features" => println!("{}", serde_json::to_string_pretty(&features::document())?),
+        "features" => println!(
+            "{}",
+            serde_json::to_string_pretty(&features::document(cli.launch.backend))?
+        ),
         #[cfg(target_os = "linux")]
         _ => return linux::dispatch(cli),
         #[cfg(not(target_os = "linux"))]

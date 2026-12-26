@@ -5,7 +5,8 @@ use std::{fs, io::Write, path::PathBuf};
 use trames_oci::{validate_id, Spec, OCI_VERSION};
 
 pub const HELP: &str = "\
-Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
+Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] [--backend NAME] COMMAND
+  A global --backend sets the default for create and run. Existing containers keep their backend.
 
   doctor [-f json]                    Check Linux prerequisites and KVM access
   features                            Print OCI runtime features as JSON
@@ -208,7 +209,9 @@ impl Cli {
                         out.bundle = val()?.into()
                     }
                     "--backend" => {
-                        launch_opt = true;
+                        // An engine can prepend a backend on every invocation.
+                        // Existing sandboxes are selected by root and ID.
+                        launch_opt |= !out.command.is_empty();
                         out.launch.backend = match val()?.as_str() {
                             "hosted" => Backend::Hosted,
                             "guest" => Backend::Guest,
@@ -480,6 +483,37 @@ mod tests {
         assert!(parse(&["run", "--network", "virtual", "--alias", "a", "id"]).is_err());
         assert!(parse(&["run", "--network", "virtual", "--segment", "..", "id"]).is_err());
         assert!(parse(&["network", "-f", "json", "id"]).unwrap().json);
+    }
+    #[test]
+    fn global_backend_selects_new_sandboxes_without_parsing_exec_payloads() {
+        for args in [
+            &["features"][..],
+            &["spec"],
+            &["create", "job"],
+            &["run", "job"],
+            &["state", "job"],
+            &["start", "job"],
+            &["delete", "-f", "job"],
+        ] {
+            let args = [&["--backend=guest"][..], args].concat();
+            assert_eq!(parse(&args).unwrap().launch.backend, Backend::Guest);
+        }
+        let cli = parse(&[
+            "--backend=guest",
+            "exec",
+            "job",
+            "/bin/echo",
+            "create",
+            "--backend",
+            "hosted",
+        ])
+        .unwrap();
+        assert_eq!(cli.args, ["/bin/echo", "create", "--backend", "hosted"]);
+        let cli = parse(&["--backend=guest", "run", "--backend", "hosted", "job"]).unwrap();
+        assert_eq!(cli.launch.backend, Backend::Hosted);
+        assert!(parse(&["--backend=unknown", "state", "job"]).is_err());
+        assert!(parse(&["state", "--backend=guest", "job"]).is_err());
+        assert!(parse(&["--cpus=2", "--backend=guest", "state", "job"]).is_err());
     }
     #[test]
     fn doctor_takes_no_container_or_launch_options() {
