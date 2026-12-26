@@ -2,6 +2,7 @@
 //! The owner waits on OCI peers and device edges. A worker enters KVM once
 //! per physical exit, without a host scheduler or an interval timer.
 mod board;
+mod net;
 mod ports;
 use super::{control, Init, Result, Sandbox};
 use board::Board;
@@ -23,7 +24,10 @@ enum Event {
 }
 
 pub(super) fn execute(sandbox: &mut Sandbox, prepared: Prepared) -> Result<u8> {
-    let (board, processors) = prepared.boot(&sandbox.init)?;
+    let (board, processors, gateway) = prepared.boot(&sandbox.init)?;
+    let mut network = gateway
+        .map(|g| net::Network::attach(&board, g))
+        .transpose()?;
     let mut wait = HostWait::new()?;
     let mut relay = Relay::default();
     let (send, receive) = mpsc::channel();
@@ -50,9 +54,10 @@ pub(super) fn execute(sandbox: &mut Sandbox, prepared: Prepared) -> Result<u8> {
                                 let (start, gate) = mpsc::sync_channel(0);
                                 send.send(Event::Created(start))
                                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                                wake.notify();
                                 gate.recv().map_err(|_| io::ErrorKind::BrokenPipe.into())
                             }
-                            Device::Console => {
+                            Device::Console | Device::Network => {
                                 wake.notify();
                                 Ok(())
                             }
@@ -71,7 +76,14 @@ pub(super) fn execute(sandbox: &mut Sandbox, prepared: Prepared) -> Result<u8> {
                 })?;
         }
         drop(send);
-        monitor(&board, sandbox, &mut wait, &mut relay, receive)
+        monitor(
+            &board,
+            sandbox,
+            &mut wait,
+            &mut relay,
+            &mut network,
+            receive,
+        )
     });
     if sandbox.cancel {
         return Ok(137);
@@ -87,10 +99,29 @@ fn monitor(
     sandbox: &mut Sandbox,
     wait: &mut HostWait,
     relay: &mut Relay,
+    network: &mut Option<net::Network<'_>>,
     receive: mpsc::Receiver<Event>,
 ) -> Result<u8> {
     if sandbox.create.is_some() {
-        match receive.recv()? {
+        let event = loop {
+            wait.begin();
+            let progress = match network {
+                Some(nic) => nic.pump(wait)?,
+                None => false,
+            };
+            match receive.try_recv() {
+                Ok(event) => break event,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("guest stopped during create".into())
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if !progress {
+                        wait.wait()?;
+                    }
+                }
+            }
+        };
+        match event {
             Event::Created(start) => {
                 if let Some(code) = sandbox.ready()? {
                     return Ok(code);
@@ -139,6 +170,11 @@ fn monitor(
         progress |= before != sandbox.control.generation();
         while let Some(s) = sandbox.root_signal() {
             relay.bus.command(SIGNAL, u64::from(s));
+        }
+        if let Some(nic) = network {
+            if !sandbox.paused() {
+                progress |= nic.pump(wait)?;
+            }
         }
         let complete = receive.try_recv();
         progress |= ports::pump(board, sandbox, wait, relay)?;

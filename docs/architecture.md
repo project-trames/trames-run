@@ -54,14 +54,22 @@
 - 支持解包目录、只读 rootfs、目录与普通文件 bind、按声明顺序装配的 proc、sysfs、tmpfs、devpts、mqueue 与 cgroup2。路径通过 Guest VFS 解析，宿主 bind 来源必须由调用方明确授权。打开来源时通过 openat2 禁止魔术链接，先检查类型，再向 VFS 交付独立文件句柄。单文件挂载只持有该 inode，不授予其父目录。
 - 支持数字 UID、GID、附加组、umask、五组 capability 掩码、noNewPrivileges、hostname、domainname、cwd、argv、env 和终端初始尺寸。未给 capabilities 时默认空集。process.rlimits 按共用内核的 prlimit 策略整组校验，支持内核已有的可写资源。虚拟设备名单和访问规则在 VFS 内生效，Guest cgroup BPF 可以继续收紧权限。
 - 在 Guest cgroup v2 子树应用 pids.limit、CPU quota/period 和 memory.limit。总内存上限也传给 Runtime 的内存预算。未指定内存时沿用 host-managed 模式。CPU 槽从宿主可用并发度及额度确定，也可传 `--cpus`。
-- 缺省网络为 `none`，使用独立虚拟网络的回环模式。Guest 目前只开放此模式。Hosted 的 `virtual` 使用本地虚拟网络和出站授权，`direct` 使用原生出站模式，`host` 需要显式选择。协议实现由共享的 trames-net 决定。
+- 缺省网络为 `none`，只允许容器自己的回环。两个后端均支持显式选择 `virtual` 获取出站授权，可叠加多个 TCP 和 UDP 端口发布。Hosted 还可选择原生出站模式 `direct` 或显式授权 `host`。
 - linux.cgroupsPath 在每个沙盒内解析并逐级建立。启用 cgroup 命名空间时，进程看到自己的子树。sysctl、OOM 分值、CPU shares 和 cpuset 均交给共享内核。Guest 不提供额外的交换空间。
 - OCI seccomp 按实际执行架构编译成经典 BPF，经共用内核验证后装到初始进程，随 fork 继承。支持无条件规则、64 位比较与掩码，以及 ALLOW、ERRNO、TRAP 和 KILL 类动作。重叠规则优先采用约束最严的动作。ABI 编号表由 scripts/syscalls.py 从 linux-raw-sys 0.12.1 的 Linux UAPI 常量生成。宿主进程的安全策略独立管理。
 - 需要具名 AppArmor 或通知监听器的配置会被拒绝。不支持的安全配置或外部命名空间引用必须报告错误。当前仅验证受信任工作负载。目录授权与宿主 no_new_privs 不能单独作为多租户安全边界。
+
+## 网络与终端
+
+两个后端复用 trames-net。Hosted 使用独立 Fabric。Guest 的协议栈在虚机内，通过一对 virtio 收发队列接入独立 EthernetGateway。每个槽位只接受绑定的 DMA 地址，监控端检查索引、长度和方向后才复制帧。原控制进程在同一个 HostWait 上处理设备通知、原生 socket 和协议到期时间。没有为收发包新增线程。
+
+只有创建者能用 `--network virtual -p` 授予宿主监听。未指定地址时只绑定 IPv4 回环。宿主端口可由操作系统分配，`ports` 读取创建时实际获得的地址。发布失败会让整次创建回滚。容器停止时释放全部监听，OCI 公共状态不携带转发信息。未安装宿主网桥或防火墙规则。引擎自带的端口发布需要单独适配，不能把它当成这些显式授权。
+
+引擎启动带终端的额外进程时，Trames 从当前 devpts 和原有额度分配一对终端，子进程继承从端。用户进程再次打开设备仍要通过原来的设备访问规则。Guest 在任务退出后等待 stdout 和 stderr 的最后一批输出被宿主接收，复用设备的共享就绪通知。
 
 ## 后续交付
 
 1. 完善容器资源限制、宿主授权、seccomp 和故障恢复。
 2. 扩展长时间、多容器和真实服务负载下的驻留、回收与延迟测量。
-3. 继续验证 Docker 和 Podman 的终端和资源统计。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。端口发布、DNS、宿主限额与统计分别验收。
+3. 继续验证 Docker 和 Podman 的资源统计、交互式窗口调整和引擎网络。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。DNS、宿主限额与统计分别验收。
 4. 按授权接入 GPU。专用 containerd shim 与 Kubernetes 多容器 Pod 共享沙盒后续单独验证。保留各容器独立根目录、PID 语义和子组额度。

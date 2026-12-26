@@ -2,7 +2,7 @@
 //! The engine supplies an unpacked directory. Only the embedding grants
 //! native paths. Every destination, cwd and executable is resolved by VFS.
 use super::Init;
-use crate::{cli::Network, kernel, Result};
+use crate::{cli::Publish, kernel, Result};
 use std::{
     collections::VecDeque,
     ffi::CString,
@@ -14,7 +14,7 @@ use std::{
     },
     path::Path,
 };
-use trames_vfs::{NetworkMode, Vfs};
+use trames_vfs::Vfs;
 
 /// Resolve the caller's source once. Classify the inode without activating
 /// devices/FIFOs, and reopen only this pinned object with the required access.
@@ -113,17 +113,9 @@ impl kernel::Grants for Sources {
     }
 }
 
-pub fn prepare(init: &Init) -> Result<kernel::Mounts> {
+pub fn prepare(init: &Init, ports: &mut Vec<Publish>) -> Result<kernel::Mounts> {
     let mut grants = Sources::open(init)?;
     let mut vfs = Vfs::default();
-    match init.launch.network {
-        Network::None => vfs.configure_local_fabric(NetworkMode::Loopback)?,
-        Network::Virtual => vfs.configure_local_fabric(NetworkMode::Outbound)?,
-        Network::Direct => vfs.configure_network(NetworkMode::Outbound)?,
-        Network::Host => vfs.configure_network(NetworkMode::Full)?,
-        Network::Sandbox => {
-            return Err("sandbox network requires an authorized packet interface".into())
-        }
-    }
+    *ports = super::network::hosted(&mut vfs, &init.launch)?;
     kernel::prepare(vfs, &init.spec, &mut grants)
 }

@@ -5,10 +5,10 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use trames_oci::Spec;
 use trames_run_kernel as policy;
 use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
-use trames_vfs::{fuse::NativeFilesystem, NetworkMode, Vfs};
+use trames_vfs::{fuse::NativeFilesystem, Vfs};
 
 type Result<T = ()> = core::result::Result<T, Box<dyn core::error::Error>>;
-pub(super) const MAGIC: &[u8] = b"TRMESOC3";
+pub(super) const MAGIC: &[u8] = b"TRMESOC4";
 struct Sources<I> {
     devices: I,
     directories: alloc::vec::IntoIter<bool>,
@@ -44,7 +44,7 @@ pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions)
     };
     let mut v = Vfs::default();
     v.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(arena::usage().0))?;
-    v.configure_local_fabric(NetworkMode::Loopback)?;
+    super::nic::configure(&mut v)?;
     let policy::Mounts {
         root: mut v,
         staging,

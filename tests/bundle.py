@@ -248,6 +248,44 @@ class Bundle(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertFalse((self.state / self.name).exists())
 
+    def test_last_output_waits_for_reader(self):
+        # Delay the last transport ACK until the original process is gone.
+        # Both split output rings must wake the final drain without stdin,
+        # another command or a periodic timer.
+        for stream, other in [(1, 2), (2, 1)]:
+            with self.subTest(stream=stream):
+                self.save(f'printf ready >&{other}; printf late >&{stream}; exit 17')
+                reader, writer = os.pipe()
+                try:
+                    n = fcntl.fcntl(writer, fcntl.F_GETPIPE_SZ)
+                    self.assertEqual(os.write(writer, b'x'*n), n)
+                    outputs = [writer, subprocess.PIPE] if stream == 1 else [subprocess.PIPE, writer]
+                    p = subprocess.Popen([*self.cli, 'run', *self.opts, self.name],
+                                         stdin=subprocess.DEVNULL, stdout=outputs[0], stderr=outputs[1])
+                    os.close(writer)
+                    writer = None
+                    try:
+                        ready = p.stderr if stream == 1 else p.stdout
+                        self.assertTrue(select.select([ready], [], [], 5)[0])
+                        self.assertEqual(ready.read(5), b'ready')
+                        # The writer cannot deliver 'late' while the pipe is full.
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            p.wait(timeout=.12)
+                        self.assertEqual(os.read(reader, n), b'x'*n)
+                        self.assertEqual(p.wait(timeout=5), 17)
+                        self.assertEqual(os.read(reader, 4), b'late')
+                    finally:
+                        if p.poll() is None:
+                            if (self.state / self.name).exists():
+                                self.call('delete', '-f', self.name)
+                            p.terminate()
+                            p.wait(timeout=5)
+                        ready.close()
+                finally:
+                    if writer is not None:
+                        os.close(writer)
+                    os.close(reader)
+
     def test_snapshot_and_last_status(self):
         self.save('echo "started $$"; exit 37')
         self.create()
@@ -349,6 +387,7 @@ class Bundle(unittest.TestCase):
         self.assertEqual(self.call('wait', self.name).stdout, b'137\n')
 
     def test_detached_exec_terminal(self):
+        self.spec['linux']['resources'] = {'devices': [{'allow':False, 'access':'rwm'}]}
         self.save('/bin/sleep 30')
         self.create()
         self.call('start', self.name)
@@ -358,8 +397,17 @@ class Bundle(unittest.TestCase):
             listener.settimeout(5)
             listener.bind(path)
             listener.listen()
-            self.call('exec', '-d', '-t', '--console-socket', path, '--pid-file', pidfile,
-                      self.name, '/bin/sh', '-ec', 'test -t 0; read x; echo "reply-$x"')
+            process = self.base / 'tty-exec.json'
+            p = copy.deepcopy(self.spec['process'])
+            p['args'] = ['/bin/sh', '-ec', 'test -t 0; test -t 1; test -t 2; '
+                         'if (exec 4<>/dev/ptmx); then exit 51; fi; '
+                         'read x; echo "reply-$x"']
+            process.write_text(json.dumps(p))
+            self.call('exec', '--tty', '--process', process, self.name, code=None)
+            p['terminal'] = True
+            process.write_text(json.dumps(p))
+            self.call('exec', '-d', '--tty', '--console-socket', path, '--pid-file', pidfile,
+                      '--process', process, self.name)
             peer, _ = listener.accept()
             with peer:
                 _, ancillary, _, _ = peer.recvmsg(256, socket.CMSG_SPACE(4))

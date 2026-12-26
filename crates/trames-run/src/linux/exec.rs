@@ -49,6 +49,10 @@ fn start(cli: &mut Cli) -> Result<Start> {
     let context = if let Some(path) = &cli.process {
         let mut p: Process = serde_json::from_slice(&fs::read(path)?)?;
         p.validate()?;
+        // conmon repeats terminal=true as --tty beside --process.
+        if cli.tty && !p.terminal {
+            return Err("--tty conflicts with process.terminal=false".into());
+        }
         request.argv = std::mem::take(&mut p.args);
         request.tty = p.terminal;
         request.size = p.console_size.map(|s| (s.height, s.width)).or(request.size);

@@ -60,7 +60,7 @@ printf 'id; uname -m; echo $$\n' | "$bin" run --backend guest --cpus 2 --bundle 
 Hosted runs guest instructions on KVM with the shared Rust kernel in the
 sandbox process. Guest runs that kernel inside the VM and uses device queues
 for granted file handles, stdio and control. Choose the backend at create or
-run time. Both support a private loopback network. A request for an unavailable
+run time. Both default to private loopback. A request for an unavailable
 transport fails explicitly.
 
 For split lifecycle commands, keep the original standard streams attached
@@ -96,6 +96,30 @@ container hooks run through Trames. `createContainer` sees the mounted tree
 under `/rootfs` and runs a pinned executable from the runtime namespace.
 `startContainer` resolves its executable inside the final container root.
 
+## Publish a service as an ordinary user
+
+Configure a trusted bundle to listen on TCP port 8080 on the container's
+network interface. Use the container's wildcard address for the matching
+address family. To give it outbound networking and a local listener, run
+
+```sh
+"$bin" create --network virtual --publish 0:8080 --bundle bundle web
+"$bin" ports -f json web
+"$bin" start web
+"$bin" ports web
+"$bin" kill web TERM
+"$bin" wait web
+"$bin" delete web
+```
+
+Use `-p [IP:]HOST:PORT[/tcp|udp]` once per listener. The default is IPv4
+loopback and TCP. Host port 0 asks the OS to choose a free port. For example,
+`-p 127.0.0.1:5053:53/udp` and `-p '[::1]:8443:443'` each grant one local
+listener. A non-loopback host address may expose the service to other
+machines. The sandbox owns the listeners from create through exit.
+`--network virtual` also enables egress. Publishing requires this option
+on either backend. The runtime does not install host firewall rules.
+
 ## Engine smoke tests
 
 For an isolated test engine with the runtime already registered, use a trusted
@@ -116,13 +140,18 @@ cargo test --workspace --locked
 for backend in hosted guest; do
   python3 tests/bundle.py --binary target/release/trames-run --rootfs bundle/rootfs --backend "$backend"
 done
+target="$(uname -m)-unknown-linux-musl"
+rustup target add "$target"
+rustc --target "$target" --edition=2021 -O tests/network.rs -o target/service
+python3 tests/network.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
 python3 tests/residency.py --binary target/release/trames-run --rootfs bundle/rootfs
 ```
 
 See [architecture and limits](docs/architecture.md) and the
 [Hosted results](docs/validation/hosted-oci-20261226.md) and
 [dual-backend results](docs/validation/guest-oci-20261226.md), plus
-[hooks and feature reporting](docs/validation/oci-hooks-20261226.md). The OCI v1.2 target
+[hooks and feature reporting](docs/validation/oci-hooks-20261226.md) and
+[ports, terminals and output drain](docs/validation/oci-ports-20261226.md). The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,
 the current file grants and host process restrictions have not been qualified
 for running untrusted workloads. Avoid granting host secrets or the runtime

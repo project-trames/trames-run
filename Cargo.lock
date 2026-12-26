@@ -1069,6 +1069,7 @@ dependencies = [
  "trames-host",
  "trames-kvm",
  "trames-linux",
+ "trames-net",
  "trames-oci",
  "trames-session",
  "trames-shared",

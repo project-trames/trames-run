@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Test a configured local OCI runtime with an already imported Alpine image."""
 import argparse
+from pathlib import Path
+import tempfile
 import subprocess
 import uuid
 
@@ -28,6 +30,18 @@ def run():
     if b'Seccomp:\t2' not in output:
         raise RuntimeError(f'expected the engine seccomp filter, got {output!r}')
     print(options.engine, 'run returned 37 and PID 1 has its seccomp filter')
+    tty = 'test -t 0; test -t 1; test -t 2; echo terminal'
+    if invoke('run', '-t', '--rm', *flags, *sh, tty).strip() != b'terminal':
+        raise RuntimeError('missing run PTY')
+    with tempfile.TemporaryDirectory(prefix='trames-volume-') as path:
+        source = Path(path) / 'input'
+        source.write_bytes(b'trames-oci')
+        cmd = 'test "$(cat /mnt/input)" = trames-oci; ! touch /mnt/forbidden; echo mounted'
+        if invoke('run', '--rm', *flags, '-v', f'{path}:/mnt:ro', *sh, cmd).strip() != b'mounted':
+            raise RuntimeError('read-only mount failed')
+        if (Path(path) / 'forbidden').exists() or source.read_bytes() != b'trames-oci':
+            raise RuntimeError('unexpected host directory mutation')
+    print(options.engine, 'run PTY and read-only volume OK')
     invoke('run', '-d', '--name', name, *flags, *sh,
            'trap "exit 42" TERM; echo ready; while :; do sleep 0.1; done')
     try:
@@ -51,6 +65,9 @@ def run():
         if echoed != payload:
             raise RuntimeError('exec binary stream mismatch')
         print(options.engine, 'exec returned 17 with numeric credentials, cwd and binary I/O')
+        if invoke('exec', '-t', name, '/bin/sh', '-ec', tty).strip() != b'terminal':
+            raise RuntimeError('missing exec PTY')
+        print(options.engine, 'exec PTY OK')
         invoke('kill', '--signal', 'TERM', name)
         status = invoke('wait', name).strip()
         if status != b'42':

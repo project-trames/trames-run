@@ -59,7 +59,7 @@ fn options(init: &Init) -> Result<RuntimeOptions> {
 }
 
 impl Sandbox {
-    pub fn prepare(mut init: Init, dir: Directory, record: Record) -> Result<Self> {
+    pub fn prepare(mut init: Init, dir: Directory, mut record: Record) -> Result<Self> {
         let doctor = trames_kvm::Doctor::inspect();
         doctor.require_probe()?;
         if init
@@ -91,7 +91,7 @@ impl Sandbox {
         init.spec.hooks.create_runtime.clear();
         let engine = match init.launch.backend {
             Backend::Hosted => {
-                let mounts = rootfs::prepare(&init)?;
+                let mounts = rootfs::prepare(&init, &mut record.ports)?;
                 if let Some(setup) = mounts.staging {
                     crate::kernel::hooks::run::<trames_kvm::Cpu>(
                         &setup,
@@ -103,7 +103,12 @@ impl Sandbox {
                 }
                 Engine::Hosted(Box::new(mounts.root))
             }
-            Backend::Guest => Engine::Guest(guest::Prepared::open(&init, &record.state, cpus)?),
+            Backend::Guest => Engine::Guest(guest::Prepared::open(
+                &init,
+                &record.state,
+                cpus,
+                &mut record.ports,
+            )?),
         };
         let control = Control::bind(&dir)?;
         if let Some(path) = &init.launch.console_socket {

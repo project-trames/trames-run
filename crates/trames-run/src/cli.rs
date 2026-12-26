@@ -13,6 +13,7 @@ Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
   start ID                             Start the configured guest process
   run [-b BUNDLE] [-d] [OPTIONS] ID    Create, start and wait (or detach)
   state ID | list [-f json]            Show OCI state
+  ports [-f json] ID                   List host addresses granted to a container
   exec [-d] [-t] [--cwd DIR] [-u UID:GID] [-e K=V] ID COMMAND [ARG ...]
   exec [--detach] --process FILE [--pid-file PATH] ID
   kill ID [SIGNAL]                     Deliver a signal to guest PID 1
@@ -24,6 +25,7 @@ Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
 Launch options:
   --backend hosted|guest               Kernel placement (default hosted)
   --network none|direct|virtual|host   Network policy (default none)
+  -p, --publish [IP:]HOST:PORT[/PROTO] Virtual TCP or UDP (default 127.0.0.1, tcp)
   --cpus N                             Limit virtual CPU slots
   --pid-file PATH                      Atomically publish sandbox PID
   --console-socket PATH                Send a PTY master to a Unix socket
@@ -69,10 +71,52 @@ pub enum Network {
     Sandbox,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publish {
+    pub host: std::net::SocketAddr,
+    pub port: u16,
+    pub protocol: Protocol,
+}
+impl Publish {
+    fn parse(input: &str) -> Result<Self> {
+        let (pair, protocol) = input.split_once('/').unwrap_or((input, "tcp"));
+        let protocol = match protocol {
+            "tcp" => Protocol::Tcp,
+            "udp" => Protocol::Udp,
+            _ => return Err("expected /tcp or /udp".into()),
+        };
+        let (host, port) = pair
+            .rsplit_once(':')
+            .ok_or("expected [IP:]HOST_PORT:CONTAINER_PORT")?;
+        let host = if host.contains(':') {
+            host.parse()?
+        } else {
+            (std::net::Ipv4Addr::LOCALHOST, host.parse::<u16>()?).into()
+        };
+        let port = port.parse()?;
+        if port == 0 {
+            return Err("the container port must be nonzero".into());
+        }
+        Ok(Self {
+            host,
+            port,
+            protocol,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Launch {
     pub backend: Backend,
     pub network: Network,
+    pub publish: Vec<Publish>,
     pub cpus: Option<usize>,
     pub console_socket: Option<PathBuf>,
 }
@@ -174,6 +218,10 @@ impl Cli {
                             _ => return Err("unknown network mode".into()),
                         }
                     }
+                    "-p" | "--publish" if out.command != "exec" => {
+                        launch_opt = true;
+                        out.launch.publish.push(Publish::parse(&val()?)?);
+                    }
                     "--cpus" => {
                         launch_opt = true;
                         let n = val()?.parse()?;
@@ -188,7 +236,7 @@ impl Cli {
                         out.detach = flag()?
                     }
                     "-f" | "--force" if out.command == "delete" => out.force = flag()?,
-                    "-f" | "--format" if out.command == "list" => {
+                    "-f" | "--format" if matches!(out.command.as_str(), "list" | "ports") => {
                         out.json = match val()?.as_str() {
                             "json" => true,
                             "table" => false,
@@ -239,6 +287,7 @@ impl Cli {
                 | "start"
                 | "state"
                 | "list"
+                | "ports"
                 | "kill"
                 | "delete"
                 | "pause"
@@ -258,6 +307,9 @@ impl Cli {
         if !matches!(cmd, "create" | "run") && (launch_opt || bundle_opt && cmd != "spec") {
             return Err(format!("launch options not valid for {cmd}").into());
         }
+        if !out.launch.publish.is_empty() && out.launch.network != Network::Virtual {
+            return Err("--publish requires --network virtual".into());
+        }
         if !matches!(cmd, "create" | "run" | "exec")
             && (out.pid_file.is_some() || out.launch.console_socket.is_some())
         {
@@ -265,8 +317,7 @@ impl Cli {
         }
         if cmd == "exec"
             && (out.args.is_empty() != exec_opt
-                || exec_opt
-                    && (out.tty || out.user.is_some() || out.cwd.is_some() || !out.env.is_empty()))
+                || exec_opt && (out.user.is_some() || out.cwd.is_some() || !out.env.is_empty()))
         {
             return Err("exec requires a command or a standalone --process FILE".into());
         }
@@ -304,6 +355,28 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn published_ports_are_explicit_and_default_to_ipv4_loopback() {
+        let p = Publish::parse("0:8000").unwrap();
+        assert_eq!(p.host, "127.0.0.1:0".parse().unwrap());
+        assert_eq!(p.port, 8000);
+        assert_eq!(p.protocol, Protocol::Tcp);
+        let p = Publish::parse("[::1]:5050:53/udp").unwrap();
+        assert_eq!(p.host, "[::1]:5050".parse().unwrap());
+        assert_eq!(p.protocol, Protocol::Udp);
+        for spec in [
+            "80",
+            "foo:81:80",
+            "0:0",
+            "90000:3",
+            "0:1/sctp",
+            "::1:8080:80",
+            "3:4/tcp/udp",
+        ] {
+            assert!(Publish::parse(spec).is_err(), "{spec}");
+        }
+    }
+
     use super::*;
     fn parse(args: &[&str]) -> Result<Cli> {
         Cli::parse(

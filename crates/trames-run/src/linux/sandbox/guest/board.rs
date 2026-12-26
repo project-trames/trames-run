@@ -2,7 +2,7 @@
 //! All host offsets and access rights are fixed before the first KVM_RUN.
 //! Never reconstruct a host address from the guest's mutable control page.
 use super::{ports, Init, Result};
-use crate::cli::Network;
+use crate::cli::Publish;
 use crate::linux::rootfs::Sources;
 use std::{
     io,
@@ -11,6 +11,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use trames_kvm::resident::{Machine, Processor, Ram, HEADER};
+use trames_net::EthernetGateway;
 use trames_vfs::{
     disk_provider::device::{Packet, VERSION},
     fuse::NativeFilesystem,
@@ -38,6 +39,7 @@ const WINDOW: usize = 65536 + PAGE;
 pub(in crate::linux::sandbox) struct Prepared {
     devices: Vec<Arc<dyn NativeFilesystem>>,
     payload: Vec<u8>,
+    gateway: Option<EthernetGateway>,
     cpus: usize,
 }
 pub(super) struct Board {
@@ -127,13 +129,17 @@ fn replenish(ram: &Ram, offset: usize) -> io::Result<()> {
 }
 
 impl Prepared {
-    pub fn open(init: &Init, state: &trames_oci::State, cpus: usize) -> Result<Self> {
-        if init.launch.network != Network::None {
-            return Err("Guest networking requires a packet grant, use --network none".into());
-        }
+    pub fn open(
+        init: &Init,
+        state: &trames_oci::State,
+        cpus: usize,
+        ports: &mut Vec<Publish>,
+    ) -> Result<Self> {
         let sources = Sources::open(init)?;
+        let (gateway, published) = crate::linux::network::guest(&init.launch)?;
+        *ports = published;
         let directories: Vec<_> = sources.0.iter().map(|g| g.directory).collect();
-        let mut payload = b"TRMESOC3".to_vec();
+        let mut payload = b"TRMESOC4".to_vec();
         let hooks = &init.spec.hooks;
         let state = (!hooks.create_container.is_empty() || !hooks.start_container.is_empty())
             .then_some(state);
@@ -145,10 +151,14 @@ impl Prepared {
         Ok(Self {
             devices,
             payload,
+            gateway,
             cpus,
         })
     }
-    pub(super) fn boot(self, init: &Init) -> Result<(Board, Vec<Processor>)> {
+    pub(super) fn boot(
+        self,
+        init: &Init,
+    ) -> Result<(Board, Vec<Processor>, Option<EthernetGateway>)> {
         let (mut ram, start) = unpack()?;
         let image = ram.bytes();
         let count = word(image, 16).max(1) as usize;
@@ -179,7 +189,12 @@ impl Prepared {
         let end = start + self.payload.len();
         let disk = end.next_multiple_of(PAGE);
         let console = disk + WINDOW * cpus;
-        let heap = console + 3 * ports::STRIDE;
+        let base = console + 3 * ports::STRIDE;
+        let (heap, nic) = if self.gateway.is_some() {
+            super::net::grant(base)
+        } else {
+            (base, [(19, 0), (20, 0), (21, 0), (22, 0)])
+        };
         let ceiling = image.len();
         if heap >= ceiling.min(3 << 30) {
             return Err("launch data exceeds low RAM".into());
@@ -214,7 +229,10 @@ impl Prepared {
             (41, 0x5452414d52414d31),
             (59, self.devices.len() as u64),
             (60, 0x54524d5354545932),
-        ] {
+        ]
+        .into_iter()
+        .chain(nic)
+        {
             let p = HEADER + index * 8;
             image[p..p + 8].copy_from_slice(&value.to_le_bytes());
         }
@@ -232,6 +250,7 @@ impl Prepared {
                 heap: heap..ceiling,
             },
             processors,
+            self.gateway,
         ))
     }
 }

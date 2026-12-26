@@ -4,6 +4,7 @@ mod control;
 use trames_cli_common::{signals::Signals, terminal::RawTerminal};
 mod exec;
 mod hooks;
+mod network;
 mod rootfs;
 mod sandbox;
 mod state;
@@ -54,6 +55,24 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
     };
     match cli.command.as_str() {
         "state" => println!("{}", serde_json::to_string(&dir.record()?.state)?),
+        "ports" => {
+            let rec = dir.record()?;
+            let ports = match rec.state.status {
+                Status::Created | Status::Running | Status::Paused => rec.ports,
+                _ => Vec::new(),
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string(&ports)?);
+            } else {
+                for p in ports {
+                    let protocol = match p.protocol {
+                        crate::cli::Protocol::Tcp => "tcp",
+                        crate::cli::Protocol::Udp => "udp",
+                    };
+                    println!("{}/{protocol} -> {}", p.port, p.host);
+                }
+            }
+        }
         "wait" => {
             if let Some(pid) = dir.record()?.live()? {
                 state::wait_exit(&pid)?;
