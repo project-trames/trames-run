@@ -25,6 +25,8 @@ type Result<T = ()> = core::result::Result<T, Box<dyn core::error::Error>>;
 
 #[path = "kernel/hooks.rs"]
 pub mod hooks;
+#[path = "kernel/inspect.rs"]
+pub mod inspect;
 
 pub trait Grants {
     fn mount(&mut self, vfs: &mut Vfs, target: &[u8], readonly: bool) -> Result;

@@ -16,6 +16,24 @@ pub const RESUME: u8 = 130;
 pub const KILL_ALL: u8 = 131;
 pub const MAX_SIGNAL: u8 = 64;
 
+// 0 is a liveness check for either target. Retain the original cancellation
+// byte for SIGKILL and keep broadcast signals disjoint from lifecycle ops.
+const ALL_OFFSET: u8 = u8::MAX - MAX_SIGNAL;
+pub fn signal_request(sig: u8, all: bool) -> u8 {
+    match (sig, all) {
+        (0, _) | (_, false) => sig,
+        (9, true) => KILL_ALL,
+        (_, true) => ALL_OFFSET + sig,
+    }
+}
+pub fn target(op: u8) -> (u8, bool) {
+    if op > ALL_OFFSET {
+        (op - ALL_OFFSET, true)
+    } else {
+        (op, false)
+    }
+}
+
 pub fn reply(mut socket: &UnixStream, result: std::result::Result<(), String>) -> io::Result<()> {
     match result {
         Ok(()) => socket.write_all(b"OK\n"),

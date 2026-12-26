@@ -8,7 +8,7 @@ use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
 use trames_vfs::{fuse::NativeFilesystem, Vfs};
 
 type Result<T = ()> = core::result::Result<T, Box<dyn core::error::Error>>;
-pub(super) const MAGIC: &[u8] = b"TRMESOC5";
+pub(super) const MAGIC: &[u8] = b"TRMESOC7";
 struct Sources<I> {
     devices: I,
     directories: alloc::vec::IntoIter<bool>,
@@ -92,7 +92,7 @@ pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions)
         process: Some((policy::process_policy(&spec)?, p.terminal)),
         commands: Some(commands::Launch {
             environment: p.env.clone(),
-            owner: commands::Owner::Foreground(policy::configure),
+            owner: commands::Owner::Foreground(policy::configure, policy::inspect::read),
         }),
         init: None,
         install: None,

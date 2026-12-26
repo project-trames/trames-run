@@ -14,7 +14,7 @@
           │     ├── 已授权目录、控制 socket、stdio 或 PTY
           │     ├── Hosted KVM → 共用 Session / Linux / VFS / Net
           │     └── Guest KVM → 同一 Rust 内核在 VM 内执行
-          └── state / start / exec / kill / pause / resume / wait / delete
+          └── state / start / exec / ps / stats / kill / pause / resume / wait / delete
 ```
 
 - **Hosted 是默认后端。** 用户指令在 KVM 上跑，宿主进程内的共用内核处理 Linux 调用。每个容器只启动本身的沙盒。并发资源按对象共享，沿用 Runtime 的 worker、HostWait、HostEvents 和进程控制通道。
@@ -30,6 +30,16 @@
 4. 引擎发起的分离式 exec 由一个可等待的转发进程保持原连接，pid-file 记录其宿主 PID。命令未获准时不发布 PID。终端由 Guest PTY 处理行规。带 `--console-socket` 的创建通过 SCM_RIGHTS 发出宿主 PTY 主端，宿主从端使用 raw 模式。普通前台 CLI 退出后恢复调用方终端。
 5. 沙盒用原子替换发布 `state.json`。除 OCI 字段外，内部记录还有启动标识、宿主进程出生时间、后端与退出码。对外 `state` 单独序列化。pidfd 用于等待与必要的强制终止，宿主 PID 复用或沙盒崩溃后不能向其他进程发信号。非正常死亡且没有退出记录时不伪造成功。
 6. 普通 `delete` 只接受 `stopped`。`delete --force` 是清理扩展。`run` 复用相同路径，前台模式等待并删除。独立的 `wait` 不保留额外服务进程。
+
+## 进程查询与信号
+
+`ps` 和 `stats` 仅在运行态可用。沙盒在原来的控制通道上按需启用 TRMINS01 查询。请求由持有 Session 的一侧处理。Hosted 在沙盒内读取，Guest 在虚机内读取。双方都用 VFS 已关联的任务来源，无需挂载 procfs、启动辅助进程或另开采样线程。每次读取来自活跃内核。任务可以在读取期间退出，两条命令之间也可能发生变化。
+
+`ps` 按容器 PID 排序，显示线程组长的名称、有效身份、状态和线程数。身份经过用户命名空间映射，输出不含 argv 和环境变量。`ps -f json` 仅输出 PID 数组。容器 PID 与 `state` 中的宿主沙盒 PID 属于两个空间。
+
+`stats` 额外请求内存驻留数据。共用内核按地址空间去重后返回原始总值，避免多线程重复计费。跨地址空间共享的页面仍可能重复计入。这一字段用于观察应用内存。比较 Hosted 和 Guest 的完整开销需要在宿主上测量沙盒 PSS。CPU 时间先按各个 vCPU 的 10 毫秒节拍取整再相加。
+
+普通 `kill` 向原来的 PID 1 投递。`kill --all` 从当前 Session 的信号目录取得各个线程组的引用，再逐组向共享收件箱投递。退出、掩码、忽略信号和作业控制沿用共用内核的处理逻辑。读取目录时不持锁唤醒任务。信号 0 只检查存活状态。KILL 仍取消整个容器并返回 137。该授权不涉及宿主同号进程。
 
 ## 生命周期钩子与特性发现
 
@@ -85,5 +95,5 @@ Hosted 直接将 Fabric 连接到网段。Guest 仅获得节点号和网卡队�
 
 1. 完善容器资源限制、宿主授权、seccomp 和故障恢复。
 2. 扩展长时间、多容器和真实服务负载下的驻留、回收与延迟测量。
-3. 继续验证 Docker 和 Podman 的资源统计、交互式窗口调整和引擎网络。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。DNS、宿主限额与统计分别验收。
+3. 继续验证 Docker 和 Podman 的资源统计和引擎网络。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。DNS、宿主限额与统计分别验收。
 4. 按授权接入 GPU。专用 containerd shim 与 Kubernetes 多容器 Pod 共享沙盒后续单独验证。保留各容器独立根目录、PID 语义和子组额度。

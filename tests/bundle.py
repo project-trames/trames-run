@@ -360,6 +360,113 @@ class Bundle(unittest.TestCase):
         self.create(code=None)
         self.assertFalse((self.state/self.name).exists())
 
+    def test_original_task_inspection_without_procfs(self):
+        self.spec['mounts'] = [m for m in self.spec['mounts'] if m['destination'] != '/proc']
+        linux = self.spec['linux']
+        linux['namespaces'].append({'type':'user'})
+        linux['uidMappings'] = [{'containerID':0,'hostID':os.getuid(),'size':1},
+                                {'containerID':50,'hostID':150000,'size':10}]
+        linux['gidMappings'] = [{'containerID':0,'hostID':os.getgid(),'size':1},
+                                {'containerID':50,'hostID':250000,'size':10}]
+        linux['resources'] = {'memory':{'limit':256*1024*1024}}
+        self.spec['process']['args'] = ['/bin/sleep','60']
+        self.save()
+        self.create()
+        for command in ['ps','stats']:
+            self.call(command, self.name, code=None)
+        self.call('start', self.name)
+
+        def query(command):
+            return json.loads(self.call(command, '-f', 'json', self.name).stdout)
+
+        # Each read must observe the same original workload. No ps process.
+        for _ in range(3):
+            self.assertEqual(query('ps'), [1])
+        first = query('stats')
+        self.assertEqual(first['processes'], 1)
+        self.assertEqual(first['threads'], 1)
+        self.assertEqual(first['cpus'], options.cpus)
+        self.assertGreater(first['resident_bytes'], 0)
+        self.assertEqual(first['memory_limit'], 256*1024*1024)
+        # A detached command keeps its caller-provided output descriptors.
+        with self.log.open('ab') as log:
+            self.call('exec', '-d', '-u', '51:54', self.name, '/bin/sleep', '45', output=log)
+        pids = query('ps')
+        self.assertEqual(len(pids), 2)
+        self.assertEqual(pids[0], 1)
+        rows = self.call('ps', self.name).stdout.decode().splitlines()
+        self.assertEqual(len(rows), 3, rows)
+        user = rows[2].split()
+        self.assertEqual(user[0], str(pids[1]))
+        self.assertEqual(user[2:5], ['51','54','1'], rows)
+        self.assertIn('sleep', rows[2])
+        second = query('stats')
+        self.assertEqual(second['processes'], 2)
+        self.assertGreater(second['resident_bytes'], first['resident_bytes'])
+        self.assertGreaterEqual(second['uptime_ms'], first['uptime_ms'])
+        self.assertGreaterEqual(second['cpu_ms'], first['cpu_ms'])
+        self.assertIn(b'RESIDENT_BYTES', self.call('stats', self.name).stdout)
+        self.call('pause', self.name)
+        for command in ['ps','stats']:
+            self.call(command, self.name, code=None)
+        self.call('resume', self.name)
+        self.assertEqual(query('ps'), pids)
+        self.call('kill', self.name, 'KILL')
+        self.call('wait', self.name)
+        self.call('stats', self.name, code=None)
+
+    def test_signal_all_before_start(self):
+        self.save('echo should-never-run')
+        self.create()
+        self.call('kill', '-a', self.name, '0')
+        self.call('kill', '--all', self.name, 'CONT')
+        self.state_is('created')
+        self.call('kill', '--all', self.name, 'TERM')
+        self.assertEqual(self.call('wait', self.name).stdout, b'143\n')
+        self.assertEqual(self.log.read_bytes(), b'')
+        self.state_is('stopped')
+
+    def test_signal_all_reaches_separate_exec_groups(self):
+        # Each shell installs its own handlers. The sleep children may
+        # also receive a broadcast, independently of their shell.
+        def script(label):
+            return (f'trap "echo {label} >>/tmp/got-usr" USR1; '
+                    f'trap "echo {label} >>/tmp/got-term" TERM; '
+                    f'echo ready >/tmp/{label}.up; '
+                    'while :; do sleep 0.1 || :; done')
+
+        def wait_for(path, labels):
+            limit = time.monotonic()+6
+            while True:
+                data = path.read_text().splitlines() if path.is_file() else []
+                if sorted(data) == sorted(labels):
+                    return
+                if time.monotonic() > limit:
+                    self.fail((path, data, labels, self.log.read_bytes()[-400:]))
+                time.sleep(.01)
+
+        folder = self.rootfs/'tmp'
+        for name in ['got-usr', 'got-term', 'init.up', 'a.up', 'b.up']:
+            (folder/name).unlink(missing_ok=True)
+        self.save(script('init'))
+        self.create()
+        self.call('start', self.name)
+        labels = ['init', 'a', 'b']
+        with self.log.open('ab') as output:
+            for label in labels[1:]:
+                self.call('exec', '-d', self.name, '/bin/sh', '-ec', script(label), output=output)
+        for name in labels:
+            wait_for(folder/(name+'.up'), ['ready'])
+        self.call('kill', '--all', self.name, '0')
+        self.call('kill', self.name, 'USR1')
+        wait_for(folder/'got-usr', ['init'])
+        self.call('kill', '-a', self.name, 'SIGUSR1')
+        wait_for(folder/'got-usr', ['init', *labels])
+        self.call('kill', '--all', self.name, 'TERM')
+        wait_for(folder/'got-term', labels)
+        self.call('kill', '--all', self.name, 'KILL')
+        self.assertEqual(self.call('wait', self.name).stdout, b'137\n')
+
     def test_snapshot_and_last_status(self):
         self.save('echo "started $$"; exit 37')
         self.create()

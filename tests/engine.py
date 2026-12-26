@@ -2,9 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Test a configured local OCI runtime with an already imported Alpine image."""
 import argparse
+import fcntl
+import os
+import pty
+import select
 from pathlib import Path
-import tempfile
+import struct
 import subprocess
+import tempfile
+import termios
+import time
 import uuid
 
 
@@ -14,6 +21,62 @@ def invoke(*args, code=0, data=b''):
     if result.returncode != code:
         raise RuntimeError((command, result.returncode, result.stdout, result.stderr))
     return result.stdout
+
+
+def resize(*args):
+    """Follow the client's controlling tty through two engine window changes."""
+    def control():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    master, slave = pty.openpty()
+    output = bytearray()
+
+    def size(rows, columns):
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+
+    def expect(marker):
+        deadline = time.monotonic()+8
+        while marker not in output:
+            delay = deadline-time.monotonic()
+            if delay <= 0 or not select.select([master], [], [], delay)[0]:
+                raise RuntimeError((args[0], 'expected', marker, bytes(output)))
+            try:
+                part = os.read(master, 4096)
+            except OSError as error:
+                raise RuntimeError((args[0], 'early close', bytes(output))) from error
+            if not part:
+                raise RuntimeError((args[0], 'eof', bytes(output)))
+            output.extend(part)
+
+    # An idle terminal must wake on SIGWINCH without keyboard input.
+    script = ('report() { size=$(stty size); echo "window $size."; '
+              'if test "$size" = "52 116"; then exit 0; fi; }; '
+              'trap report WINCH; report; n=0; '
+              'while test "$n" -lt 250; do sleep 0.1; n=$((n+1)); done; exit 70')
+    try:
+        size(33, 94)
+        client = options.client or options.engine
+        with subprocess.Popen([client, *args, '/bin/sh', '-ec', script], preexec_fn=control,
+                              stdin=slave, stdout=slave, stderr=slave) as p:
+            try:
+                os.close(slave)
+                slave = None
+                expect(b'window 33 94.')
+                for rows, cols in [(42, 103), (52, 116)]:
+                    size(rows, cols)
+                    expect(f'window {rows} {cols}.'.encode())
+                if p.wait(timeout=8):
+                    raise RuntimeError((args[0], p.returncode, bytes(output)))
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+    finally:
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
+    print(options.engine, args[0], 'received both terminal size changes')
 
 
 def run():
@@ -30,6 +93,7 @@ def run():
     if b'Seccomp:\t2' not in output:
         raise RuntimeError(f'expected the engine seccomp filter, got {output!r}')
     print(options.engine, 'run returned 37 and PID 1 has its seccomp filter')
+    resize('run', '-it', '--rm', *flags, options.image)
     tty = 'test -t 0; test -t 1; test -t 2; echo terminal'
     if invoke('run', '-t', '--rm', *flags, *sh, tty).strip() != b'terminal':
         raise RuntimeError('missing run PTY')
@@ -50,7 +114,6 @@ def run():
         client = options.client or options.engine
         with subprocess.Popen([client, 'logs', '--follow', name], stdout=subprocess.PIPE) as p:
             try:
-                import select
                 if not select.select([p.stdout], [], [], 10)[0] or p.stdout.readline().strip() != b'ready':
                     raise RuntimeError('no readiness marker in the container log')
             finally:
@@ -68,6 +131,7 @@ def run():
         if invoke('exec', '-t', name, '/bin/sh', '-ec', tty).strip() != b'terminal':
             raise RuntimeError('missing exec PTY')
         print(options.engine, 'exec PTY OK')
+        resize('exec', '-it', name)
         invoke('kill', '--signal', 'TERM', name)
         status = invoke('wait', name).strip()
         if status != b'42':

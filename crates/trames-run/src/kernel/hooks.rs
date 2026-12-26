@@ -41,6 +41,7 @@ impl GuestOutput for Io {
         control: alloc::sync::Weak<dyn trames_linux::ResidentControl>,
         _: &Vfs,
         _: Arc<trames_kernel::signal::IoTask>,
+        _: Arc<trames_kernel::signal::IoDirectory>,
     ) -> io::Result<()> {
         if let (Some(at), Some(epoch)) = (self.deadline, control.upgrade()) {
             let timer = Arc::new(Expiry {

@@ -13,11 +13,13 @@ Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
   start ID                             Start the configured guest process
   run [-b BUNDLE] [-d] [OPTIONS] ID    Create, start and wait (or detach)
   state ID | list [-f json]            Show OCI state
+  ps [-f json] ID                      List guest processes or their PIDs
+  stats [-f json] ID                   Sample guest usage and task counts
   network [-f json] ID                 Show the current virtual network attachment
   ports [-f json] ID                   List host addresses granted to a container
   exec [-d] [-t] [--cwd DIR] [-u UID:GID] [-e K=V] ID COMMAND [ARG ...]
   exec [--detach] --process FILE [--pid-file PATH] ID
-  kill ID [SIGNAL]                     Deliver a signal to guest PID 1
+  kill [-a|--all] ID [SIGNAL]          Signal guest PID 1 or all processes
   pause ID | resume ID                 Suspend or resume guest execution
   wait ID                              Wait for exit and print the exit code
   delete [-f] ID                       Delete stopped state, optionally force
@@ -269,7 +271,10 @@ impl Cli {
                     }
                     "-f" | "--force" if out.command == "delete" => out.force = flag()?,
                     "-f" | "--format"
-                        if matches!(out.command.as_str(), "list" | "ports" | "network") =>
+                        if matches!(
+                            out.command.as_str(),
+                            "list" | "ports" | "network" | "ps" | "stats"
+                        ) =>
                     {
                         out.json = match val()?.as_str() {
                             "json" => true,
@@ -324,6 +329,8 @@ impl Cli {
                 | "list"
                 | "ports"
                 | "network"
+                | "ps"
+                | "stats"
                 | "kill"
                 | "delete"
                 | "pause"

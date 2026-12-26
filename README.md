@@ -71,6 +71,8 @@ Use a program that stays alive for `exec` and `kill`.
 "$bin" create --bundle bundle --pid-file alpine.pid alpine < /dev/null >alpine.out 2>alpine.err
 "$bin" state alpine
 "$bin" start alpine
+"$bin" ps alpine
+"$bin" stats -f json alpine
 "$bin" exec alpine /bin/uname -a
 "$bin" kill alpine TERM
 "$bin" wait alpine
@@ -88,6 +90,33 @@ replaces the initial one. For a simple command, use `exec -u 1000:1000 --cwd /tm
 and `--env KEY=value` before the ID. A detached exec publishes a waitable relay
 PID only after the common kernel has admitted the command. A detached terminal
 also requires a console socket.
+
+### Observe and signal the workload
+
+`ps ID` lists the process leaders in the container's PID namespace. It shows
+effective IDs and command names. `ps -f json ID` returns the sorted numeric
+PIDs. These are guest PIDs. Use `state ID` for the host sandbox PID.
+
+`stats -f json ID` returns a single sample. Both commands require a running
+container. They work without a guest procfs mount or a utility in the image.
+They do not add a process to the results.
+
+| Field | Meaning |
+| --- | --- |
+| `processes`, `threads` | Process and task counts visible in the container |
+| `cpus`, `cpu_ms` | Virtual CPU count and total busy time, measured in 10 ms ticks per CPU |
+| `uptime_ms`, `context_switches` | Elapsed Session time and switch count |
+| `resident_bytes` | Guest user memory, counted once per distinct address space |
+| `memory_limit` | Session memory budget in bytes, or `null` under host management |
+
+Threads sharing memory contribute one address space. Two different address
+spaces may both count a shared page. To measure the cost of the whole
+sandbox, including the kernel and execution machinery, use the host-side
+PSS probe in `tests/residency.py`.
+
+`kill ID TERM` targets the original guest PID 1. Use `kill --all ID TERM` to
+signal every live process, including separate exec jobs. Signal 0 probes
+liveness. KILL terminates the sandbox and yields status 137.
 
 Check `trames-run features` for the supported configuration keys. Review
 hooks before running a bundle. `prestart`, `createRuntime`, `poststart` and
@@ -161,6 +190,10 @@ Local names do not require port publication. A segment retains the
 outbound access of `--network virtual`. Leave out `--segment` for a
 private virtual network, or leave out both flags for isolated loopback.
 
+When mounting a file or directory below a read-only root, include the mount
+point in the bundle or make the parent a writable guest mount first. Creating
+a missing target on a read-only filesystem fails.
+
 ## Engine smoke tests
 
 For an isolated test engine with the runtime already registered, use a trusted
@@ -183,11 +216,14 @@ for backend in hosted guest; do
 done
 target="$(uname -m)-unknown-linux-musl"
 rustup target add "$target"
+rustc --target "$target" --edition=2021 -O tests/tasks.rs -o target/tasks
+python3 tests/tasks.py --binary target/release/trames-run --rootfs bundle/rootfs --tasks target/tasks
 rustc --target "$target" --edition=2021 -O tests/network.rs -o target/service
 python3 tests/network.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
 python3 tests/segment.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
 python3 tests/segment.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service --ipv6
 python3 tests/residency.py --binary target/release/trames-run --rootfs bundle/rootfs
+python3 tests/services.py --binary target/release/trames-run --rootfs bundle/rootfs --service target/service
 ```
 
 See [architecture and limits](docs/architecture.md) and the validation notes
@@ -195,8 +231,9 @@ for [Hosted](docs/validation/hosted-oci-20261226.md),
 [both KVM backends](docs/validation/guest-oci-20261226.md),
 [hooks and features](docs/validation/oci-hooks-20261226.md),
 [ports, terminals and output drain](docs/validation/oci-ports-20261226.md),
-[rootless bundles](docs/validation/oci-rootless-20261226.md)
-and [shared segments](docs/validation/oci-segments-20261226.md).
+[rootless bundles](docs/validation/oci-rootless-20261226.md),
+[shared segments](docs/validation/oci-segments-20261226.md)
+and [process inspection and signals](docs/validation/oci-inspection-20261226.md).
 
 The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,

@@ -4,6 +4,7 @@ mod control;
 use trames_cli_common::{signals::Signals, terminal::RawTerminal};
 mod exec;
 mod hooks;
+mod inspect;
 mod network;
 mod rootfs;
 mod sandbox;
@@ -55,6 +56,8 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
     };
     match cli.command.as_str() {
         "state" => println!("{}", serde_json::to_string(&dir.record()?.state)?),
+        "ps" => inspect::ps(&dir, cli.json)?,
+        "stats" => inspect::stats(&dir, cli.json)?,
         "network" => {
             let rec = dir.record()?;
             let link = match rec.state.status {
@@ -108,10 +111,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
         "resume" => control::request(&dir, control::RESUME)?,
         "kill" => {
             let sig = signal_number(cli.args.first().map_or("TERM", String::as_str))?;
-            if cli.all && sig != 9 {
-                return Err("--all currently requires SIGKILL".into());
-            }
-            control::request(&dir, if cli.all { control::KILL_ALL } else { sig })?;
+            control::request(&dir, control::signal_request(sig, cli.all))?;
         }
         "exec" => return exec::exec(&dir, cli),
         _ => unreachable!(),

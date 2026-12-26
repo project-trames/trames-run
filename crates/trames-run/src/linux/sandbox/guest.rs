@@ -8,7 +8,10 @@ use super::{control, Init, Result, Sandbox};
 use board::Board;
 pub(super) use board::Prepared;
 use std::{io, sync::mpsc, thread};
-use trames_host::{multiplex::SIGNAL, resident::Relay};
+use trames_host::{
+    multiplex::{SIGNAL, SIGNAL_ALL},
+    resident::Relay,
+};
 use trames_kvm::resident::{Device, Machine};
 use trames_linux::{GuestOutput, HostWait};
 
@@ -168,6 +171,9 @@ fn monitor(
             progress = true;
         }
         progress |= before != sandbox.control.generation();
+        if let Some(s) = sandbox.all_signal() {
+            relay.bus.command(SIGNAL_ALL, u64::from(s));
+        }
         while let Some(s) = sandbox.root_signal() {
             relay.bus.command(SIGNAL, u64::from(s));
         }

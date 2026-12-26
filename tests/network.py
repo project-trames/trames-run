@@ -12,6 +12,32 @@ import tempfile
 import time
 
 
+BODY = (bytes(range(256))*517)[:132113]
+
+
+def fetch(tcp):
+    c = http.client.HTTPConnection(tcp['host'], timeout=10)
+    try:
+        c.request('GET', '/binary')
+        r = c.getresponse()
+        if r.status != 200 or r.read() != BODY:
+            raise RuntimeError(('invalid response', tcp, r.status))
+    finally:
+        c.close()
+
+
+def echo(udp):
+    host, port = udp['host'].rsplit(':', 1)
+    family = socket.AF_INET6 if host.startswith('[') else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as client:
+        client.settimeout(5)
+        client.connect((host.strip('[]'), int(port)))
+        for data in [b'first', bytes(range(256)) * 5, b'a\x00b']:
+            client.send(data)
+            if client.recv(2048) != data:
+                raise RuntimeError(('invalid echo', udp))
+
+
 def check(args, backend, work):
     bundle = work / 'bundle'
     output = work / 'service.log'
@@ -28,7 +54,6 @@ def check(args, backend, work):
 
     name = 'web-' + backend
     host = '[::1]' if args.ipv6 else '127.0.0.1'
-    family = socket.AF_INET6 if args.ipv6 else socket.AF_INET
     tcp_spec = f'{host}:0:8080' if args.ipv6 else "0:8080"
     opts = ['--backend', backend, '--cpus', str(args.cpus), '-b', bundle]
     try:
@@ -52,21 +77,9 @@ def check(args, backend, work):
             if time.monotonic() > until:
                 raise RuntimeError('service did not start')
             time.sleep(.01)
-        body = (bytes(range(256))*517)[:132113]
         for _ in range(3):
-            c = http.client.HTTPConnection(tcp['host'], timeout=10)
-            try:
-                c.request('GET', '/binary')
-                r = c.getresponse()
-                assert r.status == 200 and r.read() == body
-            finally:
-                c.close()
-        with socket.socket(family, socket.SOCK_DGRAM) as client:
-            client.settimeout(5)
-            client.connect((host.strip('[]'), int(udp['host'].split(':')[-1])))
-            for data in [b'first', bytes(range(256)) * 5, b'a\x00b']:
-                client.send(data)
-                assert client.recv(2048) == data
+            fetch(tcp)
+        echo(udp)
         assert run('wait', name) == b'0\n'
         assert json.loads(run('ports', '-f', 'json', name)) == []
         run('delete', name)

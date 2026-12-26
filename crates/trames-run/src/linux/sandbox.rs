@@ -39,6 +39,7 @@ pub struct Sandbox {
     signals: Option<Signals>,
     window: Option<(u16, u16)>,
     signal: Option<u32>,
+    broadcast: Option<u32>,
     wake: Option<Arc<HostWake>>,
     cancel: bool,
     // Drop the engine and its peer sockets before freeing their address.
@@ -135,6 +136,7 @@ impl Sandbox {
             signals: None,
             window: None,
             signal: None,
+            broadcast: None,
             wake: None,
             cancel: false,
             _lease: net.lease,
@@ -172,6 +174,7 @@ impl Sandbox {
         drop(pipe);
         loop {
             let (peer, op) = self.control.blocking()?;
+            let (op, _) = control::target(op);
             match op {
                 control::START => {
                     self.start = Some(peer);
@@ -255,7 +258,8 @@ impl Sandbox {
         }
         self.exec = Some(
             Server::bind(&self.dir.entry("control.sock"), p.env.clone())?
-                .with_admission(crate::kernel::configure),
+                .with_admission(crate::kernel::configure)
+                .with_inspection(crate::kernel::inspect::read),
         );
         let policy = std::mem::take(&mut self.policy);
         match runtime.run_with_policy(self, u64::MAX, policy) {
@@ -266,6 +270,7 @@ impl Sandbox {
     }
 
     fn handle(&mut self, op: u8) -> Result {
+        let (op, all) = control::target(op);
         match op {
             control::PAUSE => self.transition(Operation::Pause),
             control::RESUME => self.transition(Operation::Resume),
@@ -274,6 +279,7 @@ impl Sandbox {
                 match op {
                     0 => (),
                     control::KILL_ALL | 9 => self.cancel = true,
+                    _ if all => self.broadcast = Some(u32::from(op)),
                     _ => self.signal = Some(u32::from(op)),
                 }
                 Ok(())
@@ -340,6 +346,9 @@ impl GuestOutput for Sandbox {
     }
     fn paused(&self) -> bool {
         self.record.state.status == Status::Paused
+    }
+    fn all_signal(&mut self) -> Option<u32> {
+        self.broadcast.take()
     }
     fn root_signal(&mut self) -> Option<u32> {
         self.signal
