@@ -138,9 +138,22 @@ pub fn validate(spec: &Spec) -> Result {
 pub struct Mounts {
     pub root: Vfs,
     pub staging: Option<Vfs>,
+    pub memory_limits: trames_session::MemoryLimits,
 }
 
-pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Mounts> {
+/// A Guest with placement, a memory limit or v2 controls applies them before
+/// acknowledging creation. Retain deferred boot for a plain bundle.
+pub fn prepare_guest_early(spec: &Spec) -> bool {
+    let r = &spec.linux.resources;
+    !spec.hooks.create_container.is_empty()
+        || !r.unified.is_empty()
+        || r.memory.limit.is_some_and(|v| v > 0)
+        || [&r.cpu.cpus, &r.cpu.mems]
+            .into_iter()
+            .any(|s| s.as_ref().is_some_and(|s| !s.is_empty()))
+}
+
+pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants, cpus: usize) -> Result<Mounts> {
     vfs.set_umask(0);
     if let Some(p) = &spec.process {
         for limit in &p.rlimits {
@@ -149,7 +162,15 @@ pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Mo
             }
         }
     }
-    vfs.set_runtime_info(1, Default::default());
+    // cpuset writes happen before the first task refresh. The topology
+    // here must match the active slots, including a reduced Guest image.
+    vfs.set_runtime_info(
+        1,
+        trames_vfs::RuntimeInfo {
+            cpu_count: cpus,
+            ..Default::default()
+        },
+    );
     if let Some(name) = &spec.hostname {
         vfs.set_uts_name(false, name.as_bytes())?;
     }
@@ -160,11 +181,12 @@ pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Mo
         let file = format!("/proc/sys/{}", name.replace('.', "/"));
         write_control(&mut vfs, &file, value)?;
     }
-    resources(
+    let total = resources(
         &mut vfs,
         &spec.linux.resources,
         spec.linux.cgroups_path.as_deref(),
     )?;
+    let memory_limits = trames_session::MemoryLimits::configured(None, total)?;
     if spec.linux.namespaces.iter().any(|ns| ns.kind == "cgroup") {
         vfs.unshare_cgroup()?;
     }
@@ -206,7 +228,11 @@ pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Mo
             view.credentials.enter_user_namespace(ns);
         }
     }
-    Ok(Mounts { root: vfs, staging })
+    Ok(Mounts {
+        root: vfs,
+        staging,
+        memory_limits,
+    })
 }
 
 fn write_control(v: &mut Vfs, path: &str, value: &str) -> Result {
@@ -223,20 +249,14 @@ fn write_control(v: &mut Vfs, path: &str, value: &str) -> Result {
     Ok(())
 }
 
-fn resources(v: &mut Vfs, r: &Resources, placement: Option<&str>) -> Result {
-    let mut controllers = vec![];
+fn resources(v: &mut Vfs, r: &Resources, placement: Option<&str>) -> Result<Option<usize>> {
     let mut limits = vec![];
     if let Some(pids) = &r.pids {
-        if pids.limit == 0 {
-            return Err("linux.resources.pids.limit leaves no room for PID 1".into());
-        }
         if pids.limit > 0 {
-            controllers.push("+pids");
             limits.push(("pids.max", pids.limit.to_string()));
         }
     }
     if r.cpu.quota.is_some() || r.cpu.period.is_some() {
-        controllers.push("+cpu");
         let quota = r
             .cpu
             .quota
@@ -248,32 +268,36 @@ fn resources(v: &mut Vfs, r: &Resources, placement: Option<&str>) -> Result {
         ));
     }
     if let Some(limit) = r.memory.limit.filter(|v| *v > 0) {
-        controllers.push("+memory");
         limits.push(("memory.max", limit.to_string()));
     }
     if let Some(shares) = r.cpu.shares.filter(|s| *s != 0) {
-        if !controllers.contains(&"+cpu") {
-            controllers.push("+cpu");
-        }
         let weight = 1 + (shares - 2) * 9999 / 262142;
         limits.push(("cpu.weight", weight.to_string()));
     }
     for (key, list) in [("cpuset.cpus", &r.cpu.cpus), ("cpuset.mems", &r.cpu.mems)] {
         if let Some(mask) = list.as_ref().filter(|s| !s.is_empty()) {
-            if !controllers.contains(&"+cpuset") {
-                controllers.push("+cpuset");
-            }
             limits.push((key, mask.clone()));
         }
     }
+    limits.extend(r.unified.iter().map(|(k, v)| (k.as_str(), v.clone())));
     // The engine's path names a node inside this sandbox. It is never
     // concatenated with, or written to, the host's cgroup filesystem.
     let path = placement.filter(|s| !s.trim_matches('/').is_empty());
     if limits.is_empty() && path.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let mut group = "/sys/fs/cgroup".to_owned();
-    let enable = controllers.join(" ");
+    let controllers: BTreeSet<_> = limits
+        .iter()
+        .filter_map(|(name, _)| name.split_once('.'))
+        .map(|(controller, _)| controller)
+        .filter(|c| *c != "cgroup")
+        .collect();
+    let enable = controllers
+        .iter()
+        .map(|c| format!("+{c}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     for name in path
         .unwrap_or("container")
         .split('/')
@@ -286,10 +310,34 @@ fn resources(v: &mut Vfs, r: &Resources, placement: Option<&str>) -> Result {
         group.push_str(name);
         v.mkdir_at(AT_FDCWD, group.as_bytes(), 0o755)?;
     }
+    let mut total = None;
     for (file, value) in limits {
-        write_control(v, &format!("{group}/{file}"), &value)?;
+        let path = format!("{group}/{file}");
+        if file == "io.max" {
+            // The unified form can contain multiple device commands.
+            for line in value.lines() {
+                write_control(v, &path, line.trim())?;
+            }
+        } else {
+            write_control(v, &path, &value)?;
+        }
+        if matches!(file, "memory.max" | "pids.max") {
+            // Use the kernel's accepted value, including page rounding and
+            // the "max" sentinel, for the Session and hook memory budgets.
+            let fd = v.open_at(AT_FDCWD, path.as_bytes(), 0, 0)?;
+            let data = v.read(fd, 64)?;
+            v.close(fd)?;
+            let actual = core::str::from_utf8(&data)?.trim();
+            if actual == "0" {
+                return Err(format!("{path} leaves no room for PID 1").into());
+            }
+            if file == "memory.max" && actual != "max" {
+                total = Some(actual.parse()?);
+            }
+        }
     }
-    write_control(v, &format!("{group}/cgroup.procs"), "0")
+    write_control(v, &format!("{group}/cgroup.procs"), "0")?;
+    Ok(total)
 }
 
 fn directory(v: &mut Vfs, path: &str) -> Result {

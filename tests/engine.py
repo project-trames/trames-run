@@ -79,6 +79,25 @@ def resize(*args):
     print(options.engine, args[0], 'received both terminal size changes')
 
 
+def check_resources(flags, sh):
+    # The quota alone would select one slot. Preserve CPU 1 and admit all
+    # these limits in the sandbox even on a read-only host cgroup mount.
+    limits = ['--memory=128m', '--pids-limit=8', '--cpus=0.5', '--cpuset-cpus=1']
+    files = ['cpu.max', 'pids.max', 'memory.max', 'cpuset.cpus.effective']
+    expected = ['50000 100000', '8', '134217728', '1']
+    if options.engine == 'podman':
+        limits += ['--cgroup-conf=cpu.weight=333', '--cgroup-conf=memory.high=100663296']
+        files += ['cpu.weight', 'memory.high']
+        expected += ['333', '100663296']
+    script = ('grep Cpus_allowed_list /proc/self/status; grep MemTotal /proc/meminfo; '
+              'cd /sys/fs/cgroup; cat ' + ' '.join(files))
+    lines = invoke('run', '--rm', *flags, *limits, *sh, script).decode().splitlines()
+    if (len(lines) != len(expected)+2 or lines[0] != 'Cpus_allowed_list:\t1'
+            or '131072 kB' not in lines[1] or lines[2:] != expected):
+        raise RuntimeError(f'unexpected controller values {lines!r}')
+    print(options.engine, 'resource controls', dict(zip(files, lines[2:])))
+
+
 def run():
     flags = ['--runtime', options.runtime, '--network=none', '--pull=never']
     if options.engine == 'podman':
@@ -87,6 +106,8 @@ def run():
         flags += ['--security-opt', 'apparmor=unconfined']
     name = 'trames-smoke-' + uuid.uuid4().hex[:12]
     sh = [options.image, '/bin/sh', '-ec']
+    if options.resources:
+        check_resources(flags, sh)
     output = invoke('run', '--rm', *flags, *sh,
                     'test "$$" = 1; test -s /etc/hostname; grep Seccomp /proc/self/status; exit 37',
                     code=37)
@@ -149,5 +170,7 @@ if __name__ == '__main__':
     parser.add_argument('--image', required=True, help='trusted local Alpine image, never pulled')
     parser.add_argument('--no-apparmor', action='store_true',
                         help='only for an isolated test host, keep engine seccomp enabled')
+    parser.add_argument('--resources', action='store_true',
+                        help='include resource controls on a host with virtual CPUs 0 and 1 available')
     options = parser.parse_args()
     run()

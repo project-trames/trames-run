@@ -694,6 +694,121 @@ class Bundle(unittest.TestCase):
                          b'NoNewPrivs:\t1', b'CapEff:\t0000000000000000'):
             self.assertIn(expected, r.stdout)
 
+    def mount_controls(self):
+        self.spec['mounts'].append({'source':'cgroup','type':'cgroup2',
+                                    'destination':'/sys/fs/cgroup','options':['ro','nodev','nosuid']})
+
+    def test_cpuset_uses_active_slots(self):
+        self.mount_controls()
+        # The final slot can be different from the boot CPU and image capacity.
+        cpu = str(options.cpus-1)
+        self.spec['linux']['resources'] = {'cpu':{'cpus':cpu, 'mems':'0', 'quota':50000}}
+        self.save('cat /sys/fs/cgroup/cpuset.cpus /sys/fs/cgroup/cpuset.cpus.effective; '
+                  'grep Cpus_allowed_list /proc/self/status; nproc')
+        result = self.call('run', *self.opts, self.name)
+        self.assertEqual(result.stdout.decode().splitlines(), [cpu, cpu, 'Cpus_allowed_list:\t'+cpu, '1'])
+        self.spec['linux']['resources']['cpu']['cpus'] = str(options.cpus)
+        self.save()
+        self.create(code=None)
+        self.assertFalse((self.state/self.name).exists())
+
+    def test_placement_across_hooks_and_exec(self):
+        self.mount_controls()
+        cpu = '1,3' if options.cpus >= 4 else str(options.cpus-1)
+        self.spec['linux']['resources'] = {'unified':{
+            'cpuset.cpus':cpu, 'memory.max':'128M', 'pids.max':'8'}}
+        def probe(prefix=''):
+            return (f'/bin/grep Cpus_allowed_list {prefix}/proc/self/status; '
+                    f'/bin/cat {prefix}/sys/devices/system/cpu/online; '
+                    f'/bin/grep MemTotal {prefix}/proc/meminfo; '
+                    f'/bin/cat {prefix}/sys/fs/cgroup/cpuset.cpus.effective')
+        self.spec['hooks'] = {
+            'createContainer':[{'path':str(self.rootfs/'bin/busybox'), 'timeout':5, 'args':[
+                'sh', '-ec', '{ '+probe('/rootfs')+'; } >/rootfs/dev/shm/created']}],
+            'startContainer':[{'path':'/bin/sh', 'timeout':5, 'args':[
+                'sh', '-ec', '{ '+probe()+'; } >/dev/shm/started']}]}
+        self.save('{ '+probe()+'; } >/dev/shm/init.tmp; mv /dev/shm/init.tmp /dev/shm/init; exec sleep 30')
+        self.create()
+        self.call('start', self.name)
+        cmd = ('for i in $(seq 1 100); do test ! -s /dev/shm/init || break; sleep 0.01; done; '
+               'cat /dev/shm/created /dev/shm/started /dev/shm/init; '+probe())
+        lines = self.call('exec', self.name, '/bin/sh', '-ec', cmd).stdout.decode().splitlines()
+        self.assertEqual(len(lines), 16, lines)
+        for n in range(0,16,4):
+            self.assertEqual(lines[n], 'Cpus_allowed_list:\t'+cpu, lines)
+            self.assertEqual(lines[n+1], '0' if options.cpus==1 else f'0-{options.cpus-1}', lines)
+            self.assertIn('131072 kB', lines[n+2], lines)
+            self.assertEqual(lines[n+3], cpu, lines)
+        self.call('kill', self.name, 'KILL')
+        self.assertEqual(self.call('wait', self.name).stdout, b'137\n')
+
+    def test_pid_limit_after_short_hooks(self):
+        self.spec['linux']['resources'] = {'pids':{'limit':1}}
+        self.spec['hooks'] = {
+            'createContainer':[{'path':str(self.rootfs/'bin/busybox'), 'args':['true']}],
+            'startContainer':[{'path':'/bin/true'}, {'path':'/bin/true'}]}
+        self.spec['process']['args'] = ['/bin/sleep','30']
+        self.save()
+        self.create()
+        self.call('start', self.name)
+        self.call('exec', self.name, '/bin/true', code=None)
+        self.assertEqual(json.loads(self.call('ps','-f','json',self.name).stdout), [1])
+        self.call('kill', self.name, 'KILL')
+        self.assertEqual(self.call('wait', self.name).stdout, b'137\n')
+
+    def test_virtual_io_controller(self):
+        self.mount_controls()
+        self.spec['linux']['resources'] = {'unified':{
+            'io.max':'253:1 rbps=2097152 wiops=120\n 253:1 wbps=1048576'}}
+        self.save('cat /sys/fs/cgroup/io.max')
+        expected = b'253:1 rbps=2097152 wbps=1048576 riops=max wiops=120\n'
+        self.assertEqual(self.call('run', *self.opts, self.name).stdout, expected)
+        self.spec['linux']['resources']['unified']['io.max'] += '\n 253:2 wiops=3'
+        self.save()
+        self.create(code=None)
+        self.assertFalse((self.state/self.name).exists())
+
+    def test_unified_controller_admission(self):
+        self.mount_controls()
+        mask = '0' if options.cpus == 1 else f'0-{options.cpus-1}'
+        self.spec['linux']['cgroupsPath'] = '/engine/demo/leaf'
+        self.spec['linux']['resources'] = {
+            'unified': {'cpu.max':'75000 100000','cpu.weight':'230','cpuset.cpus':mask,
+                        'memory.max':'134217729','memory.high':'96M','memory.oom.group':'1',
+                        'pids.max':'9','cgroup.max.depth':'6'}}
+        self.save('cd /sys/fs/cgroup; cat cpu.max cpu.weight cpuset.cpus.effective '
+                  'memory.max memory.high memory.oom.group pids.max cgroup.max.depth; '
+                  'grep MemTotal /proc/meminfo; cat /proc/self/cgroup')
+        result = self.call('run', *self.opts, self.name)
+        lines = result.stdout.decode().splitlines()
+        self.assertEqual(lines[:8], ['75000 100000','230',mask,'134217728','100663296','1','9','6'])
+        self.assertIn('131072 kB', lines[8])
+        self.assertEqual(lines[9], '0::/')
+        self.spec['process']['args'] = ['/bin/sleep', '30']
+        self.spec['linux']['resources']['unified']['pids.max'] = '1'
+        self.save()
+        self.create()
+        self.call('start', self.name)
+        self.assertEqual(json.loads(self.call('stats','-f','json',self.name).stdout)['memory_limit'], 128*1024*1024)
+        self.call('exec', self.name, '/bin/true', code=None)
+        self.assertEqual(json.loads(self.call('ps','-f','json',self.name).stdout), [1])
+        self.call('kill', self.name, 'KILL')
+        self.assertEqual(self.call('wait', self.name).stdout, b'137\n')
+
+    def test_unified_failure_rollback(self):
+        for name, value in [('cpuset.cpus',str(options.cpus)), ('cpuset.mems','1'),
+                            ('cpu.weight','10001'), ('cpu.max','0 1'), ('memory.max','1'),
+                            ('pids.max','0'), ('unknown.max','5'), ('cpu.invalid','5'),
+                            ('cpu.stat','1'), ('cgroup.procs','0'), ('../cpu.max','max')]:
+            with self.subTest(name=name):
+                self.spec['linux']['resources'] = {'unified':{name:value}}
+                self.save()
+                self.create(code=None)
+                self.assertFalse((self.state/self.name).exists())
+        self.spec['linux']['resources'] = {'unified':{'pids.max':'16','memory.max':'max'}}
+        self.save('echo ok')
+        self.assertEqual(self.call('run', *self.opts, self.name).stdout, b'ok\n')
+
     def test_guest_limits(self):
         self.spec['linux']['resources'] = {
             'pids': {'limit':2}, 'memory': {'limit':67108864},

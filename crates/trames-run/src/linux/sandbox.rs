@@ -16,12 +16,12 @@ use trames_cli_common::{signals::Signals, terminal::window_size};
 use trames_host::exec::Server;
 use trames_linux::{GuestOutput, HostSpawn, HostState, HostWait, HostWake, OutputFd};
 use trames_oci::{Operation, Status};
-use trames_session::{MemoryLimits, ProcessPolicy, Runtime, RuntimeOptions};
+use trames_session::{ProcessPolicy, Runtime, RuntimeOptions};
 
 use trames_vfs::{ConsoleIo, ConsoleStream, NativeConsole, Vfs};
 
 enum Engine {
-    Hosted(Box<Vfs>),
+    Hosted(Box<Vfs>, RuntimeOptions),
     Guest(guest::Prepared),
 }
 pub struct Sandbox {
@@ -46,21 +46,6 @@ pub struct Sandbox {
     _lease: Option<super::network::Lease>,
 }
 
-fn options(init: &Init) -> Result<RuntimeOptions> {
-    let total = init
-        .spec
-        .linux
-        .resources
-        .memory
-        .limit
-        .filter(|&n| n > 0)
-        .map(|n| n as usize);
-    Ok(RuntimeOptions {
-        memory_limits: MemoryLimits::configured(None, total)?,
-        ..Default::default()
-    })
-}
-
 impl Sandbox {
     pub fn prepare(mut init: Init, dir: Directory, mut record: Record) -> Result<Self> {
         let doctor = trames_kvm::Doctor::inspect();
@@ -75,37 +60,32 @@ impl Sandbox {
         }
         let policy = crate::kernel::process_policy(&init.spec)?;
         let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let cap = init
-            .spec
-            .linux
-            .resources
-            .cpu
-            .quota
-            .filter(|&q| q > 0)
-            .map(|q| {
-                (q as u64).div_ceil(init.spec.linux.resources.cpu.period.unwrap_or(100000)) as usize
-            });
         let cpus = init
             .launch
             .cpus
-            .unwrap_or_else(|| available.min(cap.unwrap_or(available)));
+            .unwrap_or_else(|| init.spec.linux.resources.default_cpus(available));
         super::hooks::create(&record.state, &init.spec.hooks)?;
         init.spec.hooks.prestart.clear();
         init.spec.hooks.create_runtime.clear();
         let mut net = super::network::Setup::reserve(&init)?;
         let engine = match init.launch.backend {
             Backend::Hosted => {
-                let mounts = rootfs::prepare(&init, &mut net)?;
+                let mounts = rootfs::prepare(&init, &mut net, cpus)?;
+                let options = RuntimeOptions {
+                    memory_limits: mounts.memory_limits,
+                    ..Default::default()
+                };
                 if let Some(setup) = mounts.staging {
                     crate::kernel::hooks::run::<trames_kvm::Cpu>(
                         &setup,
                         &record.state,
                         &init.spec.hooks,
-                        options(&init)?,
+                        options,
                         trames_linux::native_memory_source(),
+                        cpus,
                     )?;
                 }
-                Engine::Hosted(Box::new(mounts.root))
+                Engine::Hosted(Box::new(mounts.root), options)
             }
             Backend::Guest => {
                 Engine::Guest(guest::Prepared::open(&init, &record.state, cpus, &mut net)?)
@@ -154,9 +134,11 @@ impl Sandbox {
     pub fn run(&mut self, pipe: UnixStream) -> Result<u8> {
         self.create = Some(pipe);
         let engine = self.engine.take().ok_or("already started")?;
-        // Only createContainer needs a running VM at create. Other guests
-        // defer all RAM setup and vCPU creation until the START request.
-        if !matches!(engine, Engine::Guest(_)) || self.init.spec.hooks.create_container.is_empty() {
+        // Keep plain Guest bundles lazy. The resident kernel acknowledges
+        // placement, memory budgets, unified controls and hooks before publication.
+        if !matches!(engine, Engine::Guest(_))
+            || !crate::kernel::prepare_guest_early(&self.init.spec)
+        {
             if let Some(code) = self.ready()? {
                 return Ok(code);
             }
@@ -225,9 +207,9 @@ impl Sandbox {
         Ok(())
     }
     fn execute(&mut self, engine: Engine) -> Result<u8> {
-        let mut vfs = match engine {
+        let (mut vfs, options) = match engine {
             Engine::Guest(prepared) => return guest::execute(self, prepared),
-            Engine::Hosted(vfs) => *vfs,
+            Engine::Hosted(vfs, options) => (*vfs, options),
         };
         let p = self
             .init
@@ -236,13 +218,13 @@ impl Sandbox {
             .as_ref()
             .ok_or("no process specified in config.json")?;
 
-        let options = options(&self.init)?;
         crate::kernel::hooks::run::<trames_kvm::Cpu>(
             &vfs,
             &self.record.state,
             &self.init.spec.hooks,
             options,
             self.host_memory_source(),
+            self.cpus,
         )?;
         let (file, argv) = crate::kernel::process(&mut vfs, p)?;
         let mut runtime =

@@ -130,9 +130,13 @@ impl kernel::Grants for Sources {
     }
 }
 
-pub fn prepare(init: &Init, network: &mut super::network::Setup) -> Result<kernel::Mounts> {
+pub fn prepare(
+    init: &Init,
+    network: &mut super::network::Setup,
+    cpus: usize,
+) -> Result<kernel::Mounts> {
     let mut grants = Sources::open(init)?;
     let mut vfs = Vfs::default();
     network.hosted(&mut vfs, &init.launch)?;
-    kernel::prepare(vfs, &init.spec, &mut grants)
+    kernel::prepare(vfs, &init.spec, &mut grants, cpus)
 }

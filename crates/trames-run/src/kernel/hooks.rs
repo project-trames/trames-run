@@ -156,6 +156,7 @@ pub fn run<C: Cpu>(
     hooks: &Hooks,
     options: RuntimeOptions,
     memory: Memory,
+    cpus: usize,
 ) -> Result {
     let (event, hooks) = match state.status {
         Status::Creating => ("createContainer", &hooks.create_container),
@@ -182,6 +183,9 @@ pub fn run<C: Cpu>(
                 input: Arc::new(Input(input.clone().into())),
                 deadline,
             };
+            // Each hook runs a separate Session that retires its PID 1.
+            // Re-admit the next leader in the original cgroup on success.
+            let placement = vfs.init_cgroup()?;
             let mut files = vfs.with_fresh_stdio();
             files.chdir(b"/")?;
             files.set_umask(0o022);
@@ -200,7 +204,9 @@ pub fn run<C: Cpu>(
             let env = hook.env.as_deref().unwrap_or_default();
             let mut runtime =
                 Runtime::<C>::load_file_with_options(file, &argv, env, files, options)?;
+            runtime.cpu_count = cpus;
             let result = runtime.run(&mut io, u64::MAX);
+            drop(runtime);
             if io.cancellation_requested() {
                 return Err("timeout".into());
             }
@@ -208,6 +214,7 @@ pub fn run<C: Cpu>(
             if code != 0 {
                 return Err(format!("exit {code}").into());
             }
+            placement.admit()?;
             Ok(())
         };
         invoke().map_err(|e| format!("{event}[{n}] {}: {e}", hook.path))?;

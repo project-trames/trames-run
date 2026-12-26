@@ -4,11 +4,11 @@ use super::{arena, commands, cpu, disk, launch::Launch, word};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use trames_oci::Spec;
 use trames_run_kernel as policy;
-use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
+use trames_session::{Runtime, RuntimeOptions};
 use trames_vfs::{fuse::NativeFilesystem, Vfs};
 
 type Result<T = ()> = core::result::Result<T, Box<dyn core::error::Error>>;
-pub(super) const MAGIC: &[u8] = b"TRMESOC7";
+pub(super) const MAGIC: &[u8] = b"TRMESOC8";
 struct Sources<I> {
     devices: I,
     directories: alloc::vec::IntoIter<bool>,
@@ -48,18 +48,12 @@ pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions)
     let policy::Mounts {
         root: mut v,
         staging,
-    } = policy::prepare(v, &spec, &mut sources)?;
+        memory_limits,
+    } = policy::prepare(v, &spec, &mut sources, super::active_cpus())?;
     if sources.directories.len() != 0 {
         return Err("unclaimed rootfs grants".into());
     }
-    let total = spec
-        .linux
-        .resources
-        .memory
-        .limit
-        .filter(|&n| n > 0)
-        .map(|n| n as usize);
-    options.memory_limits = MemoryLimits::configured(None, total)?;
+    options.memory_limits = memory_limits;
     let run = |v: &Vfs, state: &trames_oci::State| {
         policy::hooks::run::<cpu::User>(
             v,
@@ -67,11 +61,14 @@ pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions)
             &spec.hooks,
             options,
             trames_linux::GuestOutput::host_memory_source(&super::Console::default()),
+            super::active_cpus(),
         )
     };
     if let Some(setup) = staging {
         run(&setup, state.as_ref().ok_or("missing OCI hook state")?)?;
         drop(setup);
+    }
+    if policy::prepare_guest_early(&spec) {
         // This synchronous doorbell precedes console attachment. The
         // monitor acknowledges it by resuming CPU 0 only after START.
         super::time::notify_console();

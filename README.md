@@ -143,6 +143,36 @@ A mapped ID gives the process no additional access to native files.
 Host file operations still run as the runtime caller. Trames does not invoke
 host user namespace tools or change host credentials.
 
+## Set resource limits
+
+Both backends use the Trames cgroup v2 tree. A bundle can set the typed
+limits in `linux.resources` or use the string values in `unified`. For
+example, the following `linux.resources` object gives the application a
+128 MiB memory budget, at most eight tasks and half a CPU on virtual CPU 1.
+
+```json
+{
+  "cpu": {"quota": 50000, "period": 100000, "cpus": "1"},
+  "pids": {"limit": 8},
+  "unified": {"memory.max": "134217728", "memory.high": "100663296"}
+}
+```
+
+Use `--cpus 2` for this example. CPU numbers refer to virtual slots inside
+the sandbox. With no explicit count, the runtime sizes the pool using the
+available parallelism, the quota and the requested CPU numbers. A placement
+outside the active slots fails at create. A quota limits execution time even
+when the pool has more slots.
+
+The runtime enables controllers in its own hierarchy. It rejects duplicate
+typed and unified settings, unsupported files and writes to membership or
+lifecycle controls. With a cgroup namespace and a cgroup2 mount the process
+can inspect its subtree. A read-only mount lets it observe the configured
+limits. `stats -f json` reports the page-aligned Session memory budget.
+Neither backend needs permission to write the host cgroup filesystem.
+These controls apply to the guest workload. The monitor and other host
+allocations remain subject to the caller's host resource limits.
+
 ## Publish a service as an ordinary user
 
 Configure a trusted bundle to listen on TCP port 8080 on the container's
@@ -207,6 +237,10 @@ python3 tests/engine.py --engine docker --runtime trames --image trames-smoke:lo
 python3 tests/engine.py --engine podman --runtime trames-run --image localhost/trames-smoke:local --no-apparmor
 ```
 
+Add `--resources` to the engine tests on a host with CPU 1 available. They
+also check the values the workload sees for CPU, memory and task limits.
+Podman additionally passes two v2 settings through `--cgroup-conf`.
+
 ## Validation and scope
 
 ```sh
@@ -232,8 +266,9 @@ for [Hosted](docs/validation/hosted-oci-20261226.md),
 [hooks and features](docs/validation/oci-hooks-20261226.md),
 [ports, terminals and output drain](docs/validation/oci-ports-20261226.md),
 [rootless bundles](docs/validation/oci-rootless-20261226.md),
-[shared segments](docs/validation/oci-segments-20261226.md)
-and [process inspection and signals](docs/validation/oci-inspection-20261226.md).
+[shared segments](docs/validation/oci-segments-20261226.md),
+[process inspection and signals](docs/validation/oci-inspection-20261226.md)
+and [resource placement](docs/validation/oci-resources-20261226.md).
 
 The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,

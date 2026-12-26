@@ -238,6 +238,79 @@ pub struct Resources {
     pub memory: Memory,
     pub cpu: Cpu,
     pub pids: Option<Pids>,
+    pub unified: BTreeMap<String, String>,
+}
+
+impl Resources {
+    /// The kernel validates the controller and value. The key must name
+    /// exactly one file. Keep membership and lifecycle under Session control.
+    fn validate_unified(&self) -> Result<()> {
+        for (name, value) in &self.unified {
+            let Some((controller, field)) = name.split_once('.') else {
+                return Err(format!("expected controller.file in unified: {name:?}"));
+            };
+            if controller.is_empty()
+                || field.is_empty()
+                || !controller
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || name.contains(['/', '\0'])
+                || value.contains('\0')
+                || value.trim().is_empty()
+                || controller == "cgroup"
+                    && !matches!(name.as_str(), "cgroup.max.depth" | "cgroup.max.descendants")
+            {
+                return Err(format!("invalid unified resource {name:?}"));
+            }
+            let duplicate = match name.as_str() {
+                "cpu.max" => self.cpu.quota.is_some() || self.cpu.period.is_some(),
+                "cpu.weight" => self.cpu.shares.is_some_and(|n| n != 0),
+                "cpuset.cpus" => self.cpu.cpus.as_ref().is_some_and(|s| !s.is_empty()),
+                "cpuset.mems" => self.cpu.mems.as_ref().is_some_and(|s| !s.is_empty()),
+                "memory.max" => self.memory.limit.is_some(),
+                "pids.max" => self.pids.is_some(),
+                _ => false,
+            };
+            if duplicate {
+                return Err(format!("duplicate resource for unified {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Quota is a scheduling budget. If it reduces the default slot count,
+    /// preserve the CPU numbers named by a placement request. The cgroup
+    /// parser remains authoritative for syntax, topology and actual limits.
+    pub fn default_cpus(&self, available: usize) -> usize {
+        let budget = self
+            .cpu
+            .quota
+            .filter(|q| *q > 0)
+            .map(|q| (q as u64, self.cpu.period.unwrap_or(100_000)))
+            .or_else(|| {
+                let mut fields = self.unified.get("cpu.max")?.split_whitespace();
+                let quota = fields.next()?.parse::<u64>().ok()?;
+                let period = fields.next().unwrap_or("100000").parse::<u64>().ok()?;
+                Some((quota, period))
+            });
+        let Some((quota, period)) = budget.filter(|(q, p)| *q != 0 && *p != 0) else {
+            return available;
+        };
+        let highest = self
+            .cpu
+            .cpus
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.unified.get("cpuset.cpus"))
+            .and_then(|s| {
+                s.trim()
+                    .split([',', '-'])
+                    .filter_map(|v| v.parse::<usize>().ok())
+                    .max()
+            });
+        available
+            .min((quota.div_ceil(period) as usize).max(highest.map_or(1, |n| n.saturating_add(1))))
+    }
 }
 
 /// Some engines always emit an empty blockIO object. Nonempty policies
@@ -503,6 +576,7 @@ impl Spec {
             }
         }
         let r = &self.linux.resources;
+        r.validate_unified()?;
         for rule in &r.devices {
             rule.access_mask()?;
             if !matches!(rule.kind.as_deref().unwrap_or("a"), "b" | "c" | "a")
@@ -519,8 +593,10 @@ impl Spec {
             || r.cpu
                 .shares
                 .is_some_and(|s| s != 0 && !(2..=262_144).contains(&s))
-            || r.pids.as_ref().is_some_and(|p| p.limit < -1)
-            || r.cpu.quota.is_some_and(|v| v < -1 || v == 0)
+            || r.pids
+                .as_ref()
+                .is_some_and(|p| p.limit < -1 || p.limit == 0)
+            || r.cpu.quota.is_some_and(|v| v != -1 && v < 1_000)
             || r.cpu
                 .period
                 .is_some_and(|p| !(1_000..=1_000_000).contains(&p))
@@ -625,6 +701,43 @@ mod tests {
     }
 
     #[test]
+    fn unified_names_and_placement_are_checked_before_launch() {
+        let mut v = bundle();
+        for invalid in [
+            json!({"unified":{"../cpu.max":"max"}}),
+            json!({"unified":{"cpu.max/../../cgroup.procs":"0"}}),
+            json!({"unified":{"cpu":"max"}}),
+            json!({"unified":{"cpu.max":"1\0max"}}),
+            json!({"unified":{"cgroup.kill":"1"}}),
+            json!({"unified":{"memory.max":"64M"}, "memory":{"limit":123}}),
+            json!({"unified":{"pids.max":"16"}, "pids":{"limit":32}}),
+            json!({"unified":{"cpu.max":"max"}, "cpu":{"period":2000}}),
+            json!({"unified":{"cpuset.cpus":"2"}, "cpu":{"cpus":"1"}}),
+        ] {
+            v["linux"] = json!({"resources":invalid});
+            assert!(Spec::parse(v.to_string().as_bytes()).is_err(), "{v}");
+        }
+        for (resources, expected) in [
+            (
+                json!({"unified":{"cpu.max":"50000 100000","cpuset.cpus":"0,3-4"}}),
+                5,
+            ),
+            (json!({"unified":{"cpu.max":"200000"}}), 2),
+            (json!({"cpu":{"quota":50000,"period":100000,"cpus":"1"}}), 2),
+            (json!({"cpu":{"quota":50000,"period":100000}}), 1),
+            (json!({"unified":{"cpu.max":"max 100000"}}), 8),
+            (json!({"unified":{"cpu.max":"1 0"}}), 8),
+        ] {
+            v["linux"] = json!({"resources":resources});
+            let r = Spec::parse(v.to_string().as_bytes())
+                .unwrap()
+                .linux
+                .resources;
+            assert_eq!(r.default_cpus(8), expected);
+            assert_eq!(r.default_cpus(1), 1);
+        }
+    }
+    #[test]
     fn invalid_inputs_fail_closed() {
         for (key, val) in [
             ("args", json!([])),
@@ -647,6 +760,9 @@ mod tests {
             json!({"namespaces":[{"type":"pid"},{"type":"pid"}]}),
             json!({"namespaces":[{"type":"network","path":"relative"}]}),
             json!({"resources":{"memory":{"limit":-2}}}),
+            json!({"resources":{"pids":{"limit":0}}}),
+            json!({"resources":{"cpu":{"quota":999}}}),
+            json!({"resources":{"unified":{"io.max":"   "}}}),
             json!({"sysctl":{"../bad":"1"}}),
             json!({"cgroupsPath":"/a/../b"}),
             json!({"resources":{"devices":[{"allow":true,"access":"x"}]}}),

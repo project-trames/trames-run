@@ -138,7 +138,7 @@ impl Prepared {
         let sources = Sources::open(init)?;
         let gateway = network.guest(&init.launch)?;
         let directories: Vec<_> = sources.grants.iter().map(|g| g.directory).collect();
-        let mut payload = b"TRMESOC7".to_vec();
+        let mut payload = b"TRMESOC8".to_vec();
         let hooks = &init.spec.hooks;
         let state = (!hooks.create_container.is_empty() || !hooks.start_container.is_empty())
             .then_some(state);

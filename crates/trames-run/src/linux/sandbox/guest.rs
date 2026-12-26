@@ -50,7 +50,7 @@ pub(super) fn execute(sandbox: &mut Sandbox, prepared: Prepared) -> Result<u8> {
                             Device::Entropy => b.entropy(index),
                             Device::Console if creating => {
                                 // Before console attachment the boot CPU can
-                                // only ring to signal completed create hooks.
+                                // only ring to acknowledge the create phase.
                                 // Park in this synchronous exit. Dropping the
                                 // sender cancels the wait on every error path.
                                 creating = false;
