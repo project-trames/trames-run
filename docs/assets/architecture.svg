@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 572" width="1000" height="572" role="img" aria-label="trames-run architecture diagram">
+  <defs>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .font-mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-size: 12px; font-weight: 500; fill: #475569; }
+      .layer-tag { font-size: 11px; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+      .card-sub { font-size: 11px; font-weight: 500; fill: #475569; }
+      .card-code { font-size: 10.5px; font-weight: 500; fill: #334155; }
+      .arrow-label { font-size: 11px; font-weight: 600; fill: #64748b; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#94a3b8"/>
+    </marker>
+    <filter id="shadow" x="-2%" y="-2%" width="104%" height="108%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.05"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas background (clean on both GitHub light & dark themes) -->
+  <rect x="4" y="4" width="992" height="564" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="36" class="font-sans title">trames-run Architecture</text>
+  <text x="228" y="36" class="font-sans subtitle">Rootless OCI v1.2 runtime for Linux (amd64 &amp; aarch64) · Dual KVM backends in one static binary</text>
+
+  <!-- LAYER 1: Callers & Container Engines -->
+  <rect x="28" y="54" width="944" height="100" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" filter="url(#shadow)"/>
+  <text x="44" y="74" class="font-sans layer-tag" fill="#7c5269">Callers &amp; OCI Container Engines</text>
+
+  <rect x="44" y="84" width="294" height="56" rx="8" fill="#fdf4f0" stroke="#e9c4b7" stroke-width="1.2"/>
+  <text x="58" y="105" class="font-mono card-title" fill="#9a3412">trames-run CLI</text>
+  <text x="58" y="125" class="font-mono card-code">spec · doctor · create/start/exec/ps/stats</text>
+
+  <rect x="353" y="84" width="294" height="56" rx="8" fill="#f8f2f6" stroke="#dfc7d5" stroke-width="1.2"/>
+  <text x="367" y="105" class="font-sans card-title" fill="#6b3b55">Docker &amp; Podman</text>
+  <text x="367" y="125" class="font-mono card-code">bin/trames-run (Hosted) · bin/trames-run-guest</text>
+
+  <rect x="662" y="84" width="294" height="56" rx="8" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="676" y="105" class="font-sans card-title">OCI v1.2 Bundles</text>
+  <text x="676" y="125" class="font-mono card-code">config.json · hooks · seccomp · cgroups v2 · userns</text>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="500" y1="154" x2="500" y2="182" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="514" y="172" class="font-mono arrow-label">1 unprivileged sandbox process per container (no daemon · pidfd · control.sock)</text>
+
+  <!-- LAYER 2: Per-Container Sandbox Control Plane -->
+  <rect x="28" y="186" width="944" height="106" rx="10" fill="#ffffff" stroke="#7c5269" stroke-width="1.4" filter="url(#shadow)"/>
+  <rect x="28" y="186" width="944" height="26" rx="10" fill="#7c5269"/>
+  <rect x="28" y="200" width="944" height="12" fill="#7c5269"/>
+  <text x="44" y="204" class="font-sans" font-size="12" font-weight="700" fill="#ffffff">Unprivileged Per-Container Sandbox</text>
+  <text x="272" y="204" class="font-sans" font-size="11" font-weight="500" fill="#f3e8ef">CapEff = 0 · openat2 pinned file grants · no host root, userns, bridge or cgroup write</text>
+
+  <rect x="44" y="224" width="294" height="54" rx="7" fill="#faf7f9" stroke="#e5d4df" stroke-width="1.1"/>
+  <text x="58" y="244" class="font-sans card-title" fill="#6b3b55">Pinned File Grants &amp; Lifecycle</text>
+  <text x="58" y="263" class="font-mono card-code">openat2 (no magic links) · pidfd · PPID-0 exec reap</text>
+
+  <rect x="353" y="224" width="294" height="54" rx="7" fill="#faf7f9" stroke="#e5d4df" stroke-width="1.1"/>
+  <text x="367" y="244" class="font-sans card-title" fill="#6b3b55">Control, PTY &amp; Inspection</text>
+  <text x="367" y="263" class="font-mono card-code">HostWait · SCM_RIGHTS PTY · procfs-free ps/stats</text>
+
+  <rect x="662" y="224" width="294" height="54" rx="7" fill="#faf7f9" stroke="#e5d4df" stroke-width="1.1"/>
+  <text x="676" y="244" class="font-sans card-title" fill="#6b3b55">Rootless Virtual Networking</text>
+  <text x="676" y="263" class="font-mono card-code">trames-tcpip · -p TCP/UDP · --segment + .trames DNS</text>
+
+  <!-- Connectors 2 -> 3 (split to Hosted & Guest) -->
+  <line x1="265" y1="292" x2="265" y2="320" stroke="#b65437" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="90" y="311" class="font-mono arrow-label">default (Hosted KVM)</text>
+  <line x1="735" y1="292" x2="735" y2="320" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text x="748" y="311" class="font-mono arrow-label">--backend guest / trames-run-guest</text>
+
+  <!-- LAYER 3A: Hosted KVM Backend -->
+  <rect x="28" y="324" width="460" height="148" rx="10" fill="#ffffff" stroke="#b65437" stroke-width="1.6" filter="url(#shadow)"/>
+  <rect x="28" y="324" width="460" height="28" rx="10" fill="#b65437"/>
+  <rect x="28" y="340" width="460" height="12" fill="#b65437"/>
+  <text x="44" y="343" class="font-sans" font-size="12" font-weight="700" fill="#ffffff">Hosted KVM Backend (Default)</text>
+  <text x="234" y="343" class="font-sans" font-size="11" font-weight="500" fill="#fde8e0">~4.3–5.0 MiB/server @ 16 services</text>
+
+  <text x="44" y="372" class="font-mono card-code">• Guest userland runs natively on /dev/kvm vCPUs</text>
+  <text x="44" y="391" class="font-mono card-code">• Shared Rust kernel runs in sandbox process:</text>
+  <text x="58" y="409" class="font-mono card-code">trames-session · linux · vfs · trames-net · bomalloc</text>
+  <text x="44" y="428" class="font-mono card-code">• OCI seccomp BPF, cgroup v2 unified, userns, WAL mmap</text>
+  <text x="44" y="447" class="font-mono card-code">• Fast start, shared mapped code, 2 MiB MADV_DONTNEED</text>
+
+  <!-- LAYER 3B: Guest KVM Backend -->
+  <rect x="512" y="324" width="460" height="148" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6" filter="url(#shadow)"/>
+  <rect x="512" y="324" width="460" height="28" rx="10" fill="#475569"/>
+  <rect x="512" y="340" width="460" height="12" fill="#475569"/>
+  <text x="528" y="343" class="font-sans" font-size="12" font-weight="700" fill="#ffffff">Guest KVM Backend (Embedded Kernel)</text>
+  <text x="760" y="343" class="font-sans" font-size="11" font-weight="500" fill="#e2e8f0">~21.6–26.1 MiB/VM @ 16 services</text>
+
+  <text x="528" y="372" class="font-mono card-code">• Same Rust kernel &amp; OCI policy linked inside VM image</text>
+  <text x="528" y="391" class="font-mono card-code">• Up to 64 vCPUs &amp; 4 GiB demand-paged RAM per VM</text>
+  <text x="528" y="409" class="font-mono card-code">• In-VM scheduling, page faults, cgroups &amp; trames-tcpip</text>
+  <text x="528" y="428" class="font-mono card-code">• Virtio/device queues for stdio, file grants &amp; Ethernet</text>
+  <text x="528" y="447" class="font-mono card-code">• Deferred VM boot at start · cross-backend segment peers</text>
+
+  <!-- Connector 3 -> 4 -->
+  <line x1="265" y1="472" x2="265" y2="496" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="735" y1="472" x2="735" y2="496" stroke="#94a3b8" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- LAYER 4: Linux Host Kernel -->
+  <rect x="28" y="500" width="944" height="50" rx="10" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.3"/>
+  <text x="44" y="522" class="font-sans card-title">Linux Host Kernel (amd64 &amp; aarch64 · 4 KiB pages)</text>
+  <text x="44" y="540" class="font-mono card-code">Requires /dev/kvm + pidfd_open + openat2 + close_range(CLOEXEC) + procfs  ·  No root, CAP_SYS_ADMIN, CAP_NET_ADMIN or cgroup delegation</text>
+</svg>
