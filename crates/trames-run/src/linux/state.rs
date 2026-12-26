@@ -108,6 +108,24 @@ fn boot_id() -> io::Result<String> {
         .into())
 }
 
+pub(super) fn pidfd(pid: u32) -> io::Result<File> {
+    // SAFETY: pidfd_open returns a fresh owned file description or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful syscall transferred ownership.
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
+}
+
+pub(super) fn check_procfs() -> Result {
+    process_birth(process::id())?.ok_or("missing process birth time")?;
+    if boot_id()?.is_empty() {
+        return Err("empty boot ID".into());
+    }
+    Ok(())
+}
+
 impl Record {
     pub fn new(state: State, backend: Backend) -> Result<Self> {
         let owner = process::id();
@@ -130,17 +148,11 @@ impl Record {
         if self.boot_id != boot_id()? {
             return Ok(None);
         }
-        // SAFETY: pidfd_open returns a fresh owned file description or -1.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, self.owner, 0u32) };
-        if fd < 0 {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(None);
-            }
-            return Err(e.into());
-        }
-        // SAFETY: the successful syscall transferred ownership.
-        let fd = unsafe { File::from_raw_fd(fd as i32) };
+        let fd = match pidfd(self.owner) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         Ok((process_birth(self.owner)? == Some(self.birth)).then_some(fd))
     }
     pub fn stop(&mut self, code: Option<u8>) {

@@ -5,6 +5,7 @@ mod board;
 mod net;
 mod ports;
 use super::{control, Init, Result, Sandbox};
+pub(in crate::linux) use board::capacity;
 use board::Board;
 pub(super) use board::Prepared;
 use std::{io, sync::mpsc, thread};

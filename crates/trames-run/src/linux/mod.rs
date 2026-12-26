@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod console;
 mod control;
+mod doctor;
 use trames_cli_common::{signals::Signals, terminal::RawTerminal};
 mod exec;
 mod hooks;
@@ -38,6 +39,9 @@ struct Init {
 }
 
 pub fn dispatch(cli: Cli) -> Result<u8> {
+    if cli.command == "doctor" {
+        return doctor::run(cli.json);
+    }
     let root = state::root(cli.root.as_deref())?;
     match cli.command.as_str() {
         "create" | "run" => return launch(cli, root),
@@ -263,6 +267,23 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
 /// Start one independently waitable session. Descriptor 3 is the private
 /// bootstrap socket. A detached exec additionally retains its original,
 /// already connected sandbox endpoint on descriptor 4.
+// Used in pre_exec. Keep the error path allocation-free.
+fn close_on_exec_from(first: u32) -> io::Result<()> {
+    // SAFETY: only scalar arguments. This sets FD_CLOEXEC without closing.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn spawn_session(mode: &str, endpoint: Option<&UnixStream>) -> Result<(Child, UnixStream)> {
     let (pipe, other) = UnixStream::pair()?;
     let child_fd = other.as_raw_fd();
@@ -282,15 +303,10 @@ fn spawn_session(mode: &str, endpoint: Option<&UnixStream>) -> Result<(Child, Un
                 || libc::setsid() == -1
                 || libc::dup2(child_fd, 3) == -1
                 || libc::fcntl(3, libc::F_SETFD, 0) == -1
-                || libc::syscall(
-                    libc::SYS_close_range,
-                    4u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) == -1
             {
                 return Err(io::Error::last_os_error());
             }
+            close_on_exec_from(4)?;
             if let Some(fd) = endpoint {
                 if libc::dup2(fd, 4) == -1 || libc::fcntl(4, libc::F_SETFD, 0) == -1 {
                     return Err(io::Error::last_os_error());

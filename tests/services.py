@@ -112,7 +112,7 @@ def main():
                 rows.append(serve(args, base, backend))
     medians = {b: {k:round(statistics.median(r[k] for r in rows if r['backend']==b), 3)
                    for k in rows[0] if k!='backend'} for b in ('hosted', 'guest')}
-    print(json.dumps(dict(arch=platform.machine(), kernel=platform.release(), cpus=args.cpus,
+    print(json.dumps(dict(arch={"x86_64": "amd64"}.get(platform.machine(), platform.machine()), kernel=platform.release(), cpus=args.cpus,
                           services=args.count, idle_seconds=args.idle, medians=medians, results=rows),
                      indent=2))
 

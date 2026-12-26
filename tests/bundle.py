@@ -698,6 +698,28 @@ class Bundle(unittest.TestCase):
         self.spec['mounts'].append({'source':'cgroup','type':'cgroup2',
                                     'destination':'/sys/fs/cgroup','options':['ro','nodev','nosuid']})
 
+    def test_doctor_and_guest_capacity(self):
+        root = self.base / 'unused-state-dir'
+        result = subprocess.run([str(options.binary.resolve()), '--root', str(root),
+                                 'doctor', '-f', 'json'], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        info = json.loads(result.stdout)
+        self.assertTrue(info['ok'])
+        self.assertEqual(info['uid'], os.geteuid())
+        self.assertEqual(info['arch'], {'x86_64':'amd64','aarch64':'aarch64'}[os.uname().machine])
+        self.assertEqual(info['page_size'], 4096)
+        self.assertEqual(info['kvm_api'], 12)
+        self.assertGreaterEqual(info['guest_max_cpus'], 1)
+        self.assertGreater(info['guest_memory_bytes'], 0)
+        self.assertEqual(set(info['checks']), {'kvm','guest_image','openat2','pidfd_open',
+                                               'procfs','close_range_cloexec'})
+        self.assertTrue(all(error is None for error in info['checks'].values()))
+        self.assertFalse(root.exists())
+        self.assertIn(b'Guest image', self.call('doctor').stdout)
+        self.call('create', '--backend', 'guest', '--cpus', str(info['guest_max_cpus']+1),
+                  '-b', self.bundle, self.name, code=None)
+        self.assertFalse((self.state/self.name).exists())
+
     def test_cpuset_uses_active_slots(self):
         self.mount_controls()
         # The final slot can be different from the boot CPU and image capacity.

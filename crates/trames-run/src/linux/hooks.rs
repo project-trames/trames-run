@@ -31,11 +31,7 @@ fn input(state: &State) -> Result<File> {
 
 fn until(child: &Child, deadline: Instant) -> Result {
     // Our unreaped child retains its PID (and hence process group identity).
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let fd = unsafe { File::from_raw_fd(fd as i32) };
+    let fd = super::state::pidfd(child.id())?;
     let mut fds = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
@@ -78,17 +74,10 @@ fn invoke(hook: &Hook, state: &State) -> Result {
     // SAFETY: no allocation or locking between fork and exec.
     unsafe {
         command.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                || libc::syscall(
-                    libc::SYS_close_range,
-                    3u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) != 0
-            {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
+            super::close_on_exec_from(3)
         });
     }
     let deadline = hook

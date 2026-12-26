@@ -41,6 +41,7 @@ pub(in crate::linux::sandbox) struct Prepared {
     payload: Vec<u8>,
     gateway: Option<EthernetGateway>,
     cpus: usize,
+    template: Template,
 }
 pub(super) struct Board {
     pub machine: Arc<Machine>,
@@ -56,15 +57,27 @@ fn take_word(bytes: &mut &[u8]) -> Result<usize> {
     *bytes = rest;
     Ok(u64::from_le_bytes(value.try_into()?) as usize)
 }
-fn word(image: &[u8], index: usize) -> u64 {
-    let p = HEADER + 8 * index;
-    u64::from_le_bytes(image[p..p + 8].try_into().unwrap())
+/// Parse the immutable section table once, without allocating guest RAM.
+/// A plain create can reject excess CPUs and still defer boot until start.
+struct Template {
+    sections: Vec<(usize, &'static [u8])>,
+    end: usize,
+    size: usize,
+    cpus: usize,
+    stack: usize,
+    stride: usize,
 }
-fn unpack() -> Result<(Ram, usize)> {
+
+pub(in crate::linux) fn capacity() -> Result<(usize, usize)> {
+    let image = template()?;
+    Ok((image.cpus, image.size))
+}
+
+fn template() -> Result<Template> {
     let mut bytes = IMAGE.strip_prefix(b"TRMRAM01").ok_or("bad kernel image")?;
     let end = take_word(&mut bytes)?;
     let mut sections = Vec::new();
-    let mut capacity = None;
+    let mut header = None;
     let mut last = 0;
     while !bytes.is_empty() {
         let offset = take_word(&mut bytes)?;
@@ -80,31 +93,57 @@ fn unpack() -> Result<(Ram, usize)> {
         }
         last = offset + size;
         if (offset..last).contains(&HEADER) {
-            let p = HEADER - offset + 16;
-            capacity = Some(u64::from_le_bytes(data[p..p + 8].try_into()?) as usize);
+            let p = HEADER - offset;
+            header = data.get(p..p + PAGE);
         }
         sections.push((offset, data));
         bytes = rest;
     }
-    let size = capacity
-        .filter(|&n| n > end && end >= HEADER + PAGE)
-        .ok_or("missing kernel memory grant")?;
-    let mut ram = Ram::allocate(size)?;
-    for (p, data) in sections {
-        ram.bytes()[p..p + data.len()].copy_from_slice(data);
+    let header = header.ok_or("missing kernel header")?;
+    let word = |index: usize| {
+        let p = index * 8;
+        u64::from_le_bytes(header[p..p + 8].try_into().unwrap())
+    };
+    let size = word(2) as usize;
+    if size <= end
+        || end < HEADER + PAGE
+        || !size.is_multiple_of(PAGE)
+        || size > isize::MAX as usize
+    {
+        return Err("invalid kernel memory grant".into());
     }
-    if word(ram.bytes(), 5) as usize != end {
+    if word(5) as usize != end {
         return Err("wrong kernel arena offset".into());
     }
-    // Only complete pages of the immutable embedded ELF data. After
-    // unpacking, the VM owns its copy. Let the kernel reclaim the clean
-    // page-cache mapping in this process without evicting other sandboxes.
-    let first = (IMAGE.as_ptr() as usize).next_multiple_of(PAGE);
-    let last = (IMAGE.as_ptr() as usize + IMAGE.len()) & !(PAGE - 1);
-    if last > first {
-        unsafe { libc::madvise(first as *mut _, last - first, libc::MADV_DONTNEED) };
+    let stack = word(0)
+        .checked_sub(DIRECT)
+        .ok_or("wrong kernel architecture")? as usize;
+    Ok(Template {
+        sections,
+        end,
+        size,
+        cpus: word(16).max(1) as usize,
+        stack,
+        stride: word(17) as usize,
+    })
+}
+
+impl Template {
+    fn unpack(self) -> Result<Ram> {
+        let mut ram = Ram::allocate(self.size)?;
+        for (p, data) in self.sections {
+            ram.bytes()[p..p + data.len()].copy_from_slice(data);
+        }
+        // Only complete pages of the immutable embedded ELF data. After
+        // unpacking, the VM owns its copy. Let the kernel reclaim the clean
+        // page-cache mapping in this process without evicting other sandboxes.
+        let first = (IMAGE.as_ptr() as usize).next_multiple_of(PAGE);
+        let last = (IMAGE.as_ptr() as usize + IMAGE.len()) & !(PAGE - 1);
+        if last > first {
+            unsafe { libc::madvise(first as *mut _, last - first, libc::MADV_DONTNEED) };
+        }
+        Ok(ram)
     }
-    Ok((ram, end))
 }
 
 fn replenish(ram: &Ram, offset: usize) -> io::Result<()> {
@@ -135,6 +174,16 @@ impl Prepared {
         cpus: usize,
         network: &mut Setup,
     ) -> Result<Self> {
+        let template = template()?;
+        let count = template.cpus;
+        let cpus = if init.launch.cpus.is_some() {
+            cpus
+        } else {
+            cpus.min(count)
+        };
+        if cpus == 0 || cpus > count {
+            return Err(format!("guest image supports 1..={count} CPUs").into());
+        }
         let sources = Sources::open(init)?;
         let gateway = network.guest(&init.launch)?;
         let directories: Vec<_> = sources.grants.iter().map(|g| g.directory).collect();
@@ -161,27 +210,23 @@ impl Prepared {
             payload,
             gateway,
             cpus,
+            template,
         })
     }
     pub(super) fn boot(
         self,
         init: &Init,
     ) -> Result<(Board, Vec<Processor>, Option<EthernetGateway>)> {
-        let (mut ram, start) = unpack()?;
+        let Template {
+            end: start,
+            cpus: count,
+            stack,
+            stride,
+            ..
+        } = self.template;
+        let cpus = self.cpus;
+        let mut ram = self.template.unpack()?;
         let image = ram.bytes();
-        let count = word(image, 16).max(1) as usize;
-        let cpus = if init.launch.cpus.is_some() {
-            self.cpus
-        } else {
-            self.cpus.min(count)
-        };
-        if cpus == 0 || cpus > count {
-            return Err(format!("guest image supports 1..={count} CPUs").into());
-        }
-        let stack = word(image, 0)
-            .checked_sub(DIRECT)
-            .ok_or("wrong kernel architecture")? as usize;
-        let stride = word(image, 17) as usize;
         let mut entropy = Vec::new();
         for cpu in 0..cpus {
             let page = if count == 1 {

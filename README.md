@@ -14,6 +14,35 @@ access to `/dev/kvm`. There is no privileged daemon or host namespace setup
 in the basic path. Image distribution, layer assembly and builds belong to the
 container engine.
 
+## Check a Linux host
+
+Use the account that will own the containers. If you have a local archive
+and checksum file, unpack them in a fresh directory. The executable
+includes the Guest kernel. No other Trames process needs to be running.
+
+```sh
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=aarch64 ;;
+  *) exit 1 ;;
+esac
+pkg="trames-run-linux-$arch"
+sha256sum -c "$pkg.tar.gz.sha256" && tar -xzf "$pkg.tar.gz"
+bin="$PWD/$pkg/bin/trames-run"
+"$bin" doctor
+"$bin" doctor -f json
+"$bin" features
+```
+
+`doctor` inspects KVM, the host page size, pidfd_open, procfs, openat2,
+close_range with CLOEXEC and the embedded image header. It reports the
+effective UID, available parallelism and Guest capacity. Failure returns
+status 1 and a reason for each failed check. JSON uses `null` for a successful
+check. Run this before preparing a bundle. It neither starts the guest nor
+creates a state directory. A passing result covers these prerequisites only.
+For instance, the caller must still have access to the bundle and enough
+space in the chosen state directory.
+
 ## Build on Linux
 
 Use the pinned nightly, a native C toolchain, Python 3 and a 4 KiB page host.
@@ -36,6 +65,8 @@ esac
 python3 runtime/scripts/build-guest-cli.py --arch "$arch"
 python3 scripts/build-guest.py --arch "$arch"
 cargo build --locked --release
+bin="$PWD/target/release/trames-run"
+"$bin" doctor
 ```
 
 The last Python step links the Rust kernel, inspects the freestanding image,
@@ -44,14 +75,32 @@ kernel policy, or guest entry changes. Both backends travel in one binary.
 The default image supports up to 64 vCPUs and 4 GiB of demand-paged RAM.
 Use `--max-cpus` and `--memory-mib` at image build time to change its capacity.
 
+## Package a local build
+
+Run the following from the source checkout with the corresponding generated
+guest image still in `target/guest/`. The script checks the Runtime pin,
+reads the ELF architecture and verifies the embedded image against that file.
+It writes an archive and a SHA-256 sidecar per architecture in `target/dist`.
+
+```sh
+python3 scripts/package.py --binary target/release/trames-run
+(cd target/dist && sha256sum -c trames-run-linux-*.tar.gz.sha256)
+```
+
+The manifest identifies the packaging checkout and records hashes of the
+executable and guest image. Use binaries built from that checkout. The
+default timestamp is the commit time. Set `SOURCE_DATE_EPOCH` to override it.
+The archive contains the CLI, documentation and notices. A dynamically
+linked build still requires its usual Linux loader and libraries.
+
 ## Run an unpacked bundle
 
-Place a matching Alpine minirootfs in `bundle/rootfs/`. The generated config
+Set `bin` using the archive or build instructions above. Place a matching
+Alpine minirootfs in `bundle/rootfs/`. The generated config
 runs `/bin/sh` with a private guest network. Change `process.args` in
 `bundle/config.json` to select another program.
 
 ```sh
-bin="$PWD/target/release/trames-run"
 "$bin" spec --bundle bundle
 printf 'id; uname -m; echo $$\n' | "$bin" run --bundle bundle alpine
 printf 'id; uname -m; echo $$\n' | "$bin" run --backend guest --cpus 2 --bundle bundle alpine
@@ -250,6 +299,8 @@ for backend in hosted guest; do
 done
 target="$(uname -m)-unknown-linux-musl"
 rustup target add "$target"
+rustc --target "$target" --edition=2021 -O tests/append.rs -o target/append
+python3 tests/append.py --binary target/release/trames-run --rootfs bundle/rootfs --writer target/append
 rustc --target "$target" --edition=2021 -O tests/tasks.rs -o target/tasks
 python3 tests/tasks.py --binary target/release/trames-run --rootfs bundle/rootfs --tasks target/tasks
 rustc --target "$target" --edition=2021 -O tests/network.rs -o target/service
@@ -267,8 +318,9 @@ for [Hosted](docs/validation/hosted-oci-20261226.md),
 [ports, terminals and output drain](docs/validation/oci-ports-20261226.md),
 [rootless bundles](docs/validation/oci-rootless-20261226.md),
 [shared segments](docs/validation/oci-segments-20261226.md),
-[process inspection and signals](docs/validation/oci-inspection-20261226.md)
-and [resource placement](docs/validation/oci-resources-20261226.md).
+[process inspection and signals](docs/validation/oci-inspection-20261226.md),
+[resource placement](docs/validation/oci-resources-20261226.md)
+and [concurrent creation and host checks](docs/validation/oci-grants-20261226.md).
 
 The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,

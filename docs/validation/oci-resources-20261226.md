@@ -58,4 +58,5 @@ Direct KVM tests ran without effective capabilities.
 In one separate GNU release run, the Guest signal broadcast test lost
 one TERM log record. A four-writer workload reproduced EAGAIN while
 concurrently creating previously absent files in a granted directory,
-without sending any signal. Track this independently of CPU placement.
+without sending any signal. The [grant creation follow-up](oci-grants-20261226.md)
+records the fix and both repeat runs.

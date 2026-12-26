@@ -7,6 +7,7 @@ use trames_oci::{validate_id, Spec, OCI_VERSION};
 pub const HELP: &str = "\
 Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
 
+  doctor [-f json]                    Check Linux prerequisites and KVM access
   features                            Print OCI runtime features as JSON
   spec [--rootless] [-b BUNDLE]       Write a new config.json for rootfs/
   create [-b BUNDLE] [OPTIONS] ID      Prepare a container without running argv
@@ -273,7 +274,7 @@ impl Cli {
                     "-f" | "--format"
                         if matches!(
                             out.command.as_str(),
-                            "list" | "ports" | "network" | "ps" | "stats"
+                            "list" | "ports" | "network" | "ps" | "stats" | "doctor"
                         ) =>
                     {
                         out.json = match val()?.as_str() {
@@ -322,6 +323,7 @@ impl Cli {
             cmd,
             "spec"
                 | "features"
+                | "doctor"
                 | "run"
                 | "create"
                 | "start"
@@ -340,7 +342,7 @@ impl Cli {
         ) {
             return Err(format!("unknown or missing command {cmd:?}. See --help").into());
         }
-        if matches!(cmd, "spec" | "list" | "features") {
+        if matches!(cmd, "spec" | "list" | "features" | "doctor") {
             if !out.id.is_empty() {
                 return Err(format!("{cmd} takes no ID").into());
             }
@@ -478,6 +480,12 @@ mod tests {
         assert!(parse(&["run", "--network", "virtual", "--alias", "a", "id"]).is_err());
         assert!(parse(&["run", "--network", "virtual", "--segment", "..", "id"]).is_err());
         assert!(parse(&["network", "-f", "json", "id"]).unwrap().json);
+    }
+    #[test]
+    fn doctor_takes_no_container_or_launch_options() {
+        assert!(parse(&["doctor", "-f", "json"]).unwrap().json);
+        assert!(parse(&["doctor", "id"]).is_err());
+        assert!(parse(&["doctor", "--cpus", "1"]).is_err());
     }
     #[test]
     fn literal_exec_args() {

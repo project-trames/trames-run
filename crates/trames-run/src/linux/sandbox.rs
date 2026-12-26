@@ -7,6 +7,7 @@ use super::{
     Init,
 };
 use crate::{cli::Backend, Result};
+pub(super) use guest::capacity;
 use std::{
     io::{self, Write},
     os::unix::net::UnixStream,

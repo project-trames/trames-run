@@ -18,7 +18,7 @@ use trames_vfs::Vfs;
 
 /// Resolve the caller's source once. Classify the inode without activating
 /// devices/FIFOs, and reopen only this pinned object with the required access.
-fn grant(path: &Path, readonly: bool, directory_only: bool) -> Result<(File, bool)> {
+pub(super) fn grant(path: &Path, readonly: bool, directory_only: bool) -> Result<(File, bool)> {
     let name = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: all-zero is the extensible open_how initialization required by Linux.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
