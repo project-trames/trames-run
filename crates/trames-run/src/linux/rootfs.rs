@@ -3,9 +3,58 @@
 //! native paths. Every destination, cwd and executable is resolved by VFS.
 use super::Init;
 use crate::{cli::Network, Result};
-use std::{path::Path, sync::Arc};
+use std::{
+    ffi::CString,
+    fs::{File, OpenOptions},
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
+    sync::Arc,
+};
 use trames_oci::{Mount, Process, Resources, Spec};
-use trames_vfs::{Credentials, Errno, NetworkMode, Vfs, AT_FDCWD};
+use trames_vfs::{Credentials, DeviceGrant, Errno, NetworkMode, Vfs, AT_FDCWD};
+
+/// Resolve the caller's source once. Classify the inode without activating
+/// devices/FIFOs, and reopen only this pinned object with the required access.
+fn grant(path: &Path, readonly: bool, directory_only: bool) -> Result<(File, bool)> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: all-zero is the extensible open_how initialization required by Linux.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_MAGICLINKS;
+    // SAFETY: live C string and a fully initialized open_how of the stated length.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            &how,
+            std::mem::size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "open grant {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        )
+        .into());
+    }
+    // SAFETY: openat2 returned a new descriptor owned by this call.
+    let pin = unsafe { File::from_raw_fd(fd as i32) };
+    let meta = pin.metadata()?;
+    if !meta.is_dir() && (directory_only || !meta.is_file()) {
+        return Err(format!("unsupported source type {}", path.display()).into());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(!readonly && meta.is_file())
+        .open(format!("/proc/self/fd/{}", pin.as_raw_fd()))?;
+    Ok((file, meta.is_dir()))
+}
 
 pub fn prepare(init: &Init) -> Result<Vfs> {
     let spec = &init.spec;
@@ -33,12 +82,17 @@ pub fn prepare(init: &Init) -> Result<Vfs> {
         }
     }
     if let Some(p) = &spec.process {
-        if !p.rlimits.is_empty() {
-            return Err("process.rlimits not supported".into());
-        }
         credentials(p)?;
     }
     let mut vfs = Vfs::default();
+    vfs.set_umask(0);
+    if let Some(p) = &spec.process {
+        for limit in &p.rlimits {
+            if limit.resource()? == 7 && limit.hard > u64::from(vfs.descriptor_ceiling().get()) {
+                return Err("RLIMIT_NOFILE exceeds guest nr_open".into());
+            }
+        }
+    }
     match init.launch.network {
         Network::None => vfs.configure_local_fabric(NetworkMode::Loopback)?,
         Network::Virtual => vfs.configure_local_fabric(NetworkMode::Outbound)?,
@@ -58,13 +112,15 @@ pub fn prepare(init: &Init) -> Result<Vfs> {
     resources(&mut vfs, &spec.linux.resources)?;
     vfs.mkdir_at(AT_FDCWD, b"/rootfs", 0o755)?;
     let source = init.bundle.join(&spec.root.path);
-    vfs.mount_host(b"/rootfs", &source, spec.root.readonly)
+    let (root, _) = grant(&source, spec.root.readonly, true)?;
+    vfs.mount_host_file(b"/rootfs", root, spec.root.readonly)
         .map_err(|e| format!("root.path {}: {e}", source.display()))?;
     vfs.chroot(b"/rootfs")?;
     vfs.chdir(b"/")?;
     for mount in &spec.mounts {
         attach(&mut vfs, mount).map_err(|e| format!("mount {}: {e}", mount.destination))?;
     }
+    devices(&mut vfs, spec)?;
     protect(&mut vfs, spec)?;
     Ok(vfs)
 }
@@ -158,7 +214,8 @@ fn attach(v: &mut Vfs, m: &Mount) -> Result {
             "exec" => flags &= !8,
             "noatime" => flags |= 1024,
             "nodiratime" => flags |= 2048,
-            "relatime" => flags |= 1 << 21,
+            "relatime" => flags = (flags & !(1024 | (1 << 24))) | (1 << 21),
+            "strictatime" => flags = (flags & !(1024 | (1 << 21))) | (1 << 24),
             other => data.push(other),
         }
     }
@@ -171,17 +228,33 @@ fn attach(v: &mut Vfs, m: &Mount) -> Result {
         if !Path::new(src).is_absolute() {
             return Err("bind source must be absolute".into());
         }
-        if !Path::new(src).is_dir() {
-            return Err("bind source is not a directory".into());
+        let readonly = flags & 1 != 0;
+        let (source, is_dir) = grant(Path::new(src), readonly, false)?;
+        if is_dir {
+            directory(v, &m.destination)?;
+        } else if let Err(e) = v.stat_at(AT_FDCWD, dst) {
+            if e != Errno(2) {
+                return Err(e.into());
+            }
+            let parent = m.destination.rsplit_once('/').unwrap().0;
+            directory(v, parent)?;
+            let fd = v.open_at(
+                AT_FDCWD,
+                dst,
+                (libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY) as u32,
+                0o644,
+            )?;
+            v.close(fd)?;
         }
-        directory(v, &m.destination)?;
-        v.mount_host(dst, src, flags & 1 != 0)?;
+        v.mount_host_file(dst, source, readonly)?;
         if flags & !7 != 0 {
             v.mount(None, dst, None, flags | 4096 | 32 | 2 | 4, None)?;
         }
         return Ok(());
     }
     let kind = m.kind.as_deref().ok_or("missing mount type")?;
+    // OCI engines use the generic cgroup name for a unified hierarchy too.
+    let kind = if kind == "cgroup" { "cgroup2" } else { kind };
     if !matches!(
         kind,
         "proc" | "sysfs" | "devpts" | "tmpfs" | "mqueue" | "cgroup2"
@@ -223,6 +296,89 @@ fn attach(v: &mut Vfs, m: &Mount) -> Result {
             v.symlink_at(link.as_bytes(), AT_FDCWD, format!("/dev/{name}").as_bytes())?;
         }
     }
+    Ok(())
+}
+
+fn devices(v: &mut Vfs, spec: &Spec) -> Result {
+    // Authorize virtual devices only. A wildcard permission can never create
+    // a host device grant. Apply OCI changes in order for each exposed number.
+    let mut numbers = std::collections::BTreeSet::new();
+    for minor in [3, 5, 7, 8, 9] {
+        numbers.insert((false, 1, Some(minor)));
+    }
+    numbers.insert((false, 5, Some(0)));
+    numbers.insert((false, 5, Some(2)));
+    for major in 136..=143 {
+        numbers.insert((false, major, None));
+    }
+    if spec.process.as_ref().is_some_and(|p| p.terminal) {
+        numbers.insert((false, 5, Some(1)));
+        if matches!(v.stat_at(AT_FDCWD, b"/dev/console"), Err(Errno(2))) {
+            v.symlink_at(b"/dev/tty", AT_FDCWD, b"/dev/console")?;
+        }
+    }
+
+    for dev in &spec.linux.devices {
+        let mode = match dev.kind.as_str() {
+            "c" | "u" => 0o20000,
+            "b" => 0o60000,
+            "p" => 0o10000,
+            _ => return Err("invalid device type".into()),
+        };
+        if mode != 0o10000 {
+            numbers.insert((mode == 0o60000, dev.major, Some(dev.minor)));
+        }
+        let path = dev.path.as_bytes();
+        directory(v, dev.path.rsplit_once('/').unwrap().0)?;
+        let encoded = (dev.major << 8) | (dev.minor & 0xff) | ((dev.minor & !0xff) << 12);
+        v.mknod_at(
+            AT_FDCWD,
+            path,
+            mode | dev.file_mode.unwrap_or(0o666),
+            encoded.into(),
+        )
+        .map_err(|e| format!("create virtual device {}: {e}", dev.path))?;
+        if dev.uid.is_some() || dev.gid.is_some() {
+            v.chown_at(
+                AT_FDCWD,
+                path,
+                dev.uid.unwrap_or(0),
+                dev.gid.unwrap_or(0),
+                true,
+            )?;
+        }
+    }
+    let mut grants = Vec::new();
+    for (block, major, minor) in numbers {
+        let base = DeviceGrant {
+            allow: true,
+            block,
+            major,
+            minor,
+            access: 7,
+        };
+        grants.push(base);
+        for r in &spec.linux.resources.devices {
+            if r.kind
+                .as_deref()
+                .is_some_and(|k| k != "a" && (k == "b") != block)
+                || r.major.is_some_and(|n| n >= 0 && n != i64::from(major))
+            {
+                continue;
+            }
+            let selected = r.minor.and_then(|n| u32::try_from(n).ok());
+            if minor.zip(selected).is_some_and(|(a, b)| a != b) {
+                continue;
+            }
+            grants.push(DeviceGrant {
+                allow: r.allow,
+                minor: minor.or(selected),
+                access: r.access_mask()?,
+                ..base
+            });
+        }
+    }
+    v.seal_device_grants(grants)?;
     Ok(())
 }
 

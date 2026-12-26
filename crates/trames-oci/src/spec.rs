@@ -130,6 +130,7 @@ pub struct Rlimit {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Linux {
+    pub devices: Vec<Device>,
     pub namespaces: Vec<Namespace>,
     pub resources: Resources,
     pub masked_paths: Vec<String>,
@@ -149,6 +150,7 @@ pub struct Namespace {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Resources {
+    pub devices: Vec<DeviceRule>,
     pub memory: Memory,
     pub cpu: Cpu,
     pub pids: Option<Pids>,
@@ -171,6 +173,77 @@ pub struct Cpu {
 #[serde(deny_unknown_fields)]
 pub struct Pids {
     pub limit: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Device {
+    pub path: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub major: u32,
+    pub minor: u32,
+    pub file_mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceRule {
+    pub allow: bool,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub major: Option<i64>,
+    pub minor: Option<i64>,
+    pub access: Option<String>,
+}
+
+impl DeviceRule {
+    pub fn access_mask(&self) -> Result<u32> {
+        let mut mask = 0;
+        for byte in self.access.as_deref().unwrap_or("rwm").bytes() {
+            mask |= match byte {
+                b'm' => 1,
+                b'r' => 2,
+                b'w' => 4,
+                _ => return Err("invalid device access".into()),
+            };
+        }
+        if mask == 0 {
+            return Err("empty device access".into());
+        }
+        Ok(mask)
+    }
+}
+
+impl Rlimit {
+    /// Linux amd64 and aarch64 share this resource numbering.
+    pub fn resource(&self) -> Result<u64> {
+        let names = [
+            "CPU",
+            "FSIZE",
+            "DATA",
+            "STACK",
+            "CORE",
+            "RSS",
+            "NPROC",
+            "NOFILE",
+            "MEMLOCK",
+            "AS",
+            "LOCKS",
+            "SIGPENDING",
+            "MSGQUEUE",
+            "NICE",
+            "RTPRIO",
+            "RTTIME",
+        ];
+        self.kind
+            .strip_prefix("RLIMIT_")
+            .and_then(|name| names.iter().position(|&s| s == name))
+            .map(|n| n as u64)
+            .ok_or_else(|| format!("unknown resource {}", self.kind))
+    }
 }
 
 fn valid_env(entries: &[String]) -> bool {
@@ -208,7 +281,7 @@ impl Process {
         }
         let mut limits = BTreeSet::new();
         for r in &self.rlimits {
-            if !limits.insert(&r.kind) || r.soft > r.hard || !r.kind.starts_with("RLIMIT_") {
+            if !limits.insert(r.resource()?) || r.soft > r.hard {
                 return Err(format!("invalid or duplicate process.rlimits {}", r.kind));
             }
         }
@@ -277,7 +350,31 @@ impl Spec {
                 return Err(format!("invalid or duplicate namespace {}", ns.kind));
             }
         }
+        let mut devices = BTreeSet::new();
+        for device in &self.linux.devices {
+            if !absolute(&device.path)
+                || device.path.split('/').any(|s| s == "..")
+                || !devices.insert(&device.path)
+                || !matches!(device.kind.as_str(), "b" | "c" | "u" | "p")
+                || device.major > 4095
+                || device.minor > 1048575
+                || device.file_mode.is_some_and(|n| n > 0o7777)
+                || device.uid == Some(u32::MAX)
+                || device.gid == Some(u32::MAX)
+            {
+                return Err(format!("invalid device {:?}", device.path));
+            }
+        }
         let r = &self.linux.resources;
+        for rule in &r.devices {
+            rule.access_mask()?;
+            if !matches!(rule.kind.as_deref().unwrap_or("a"), "b" | "c" | "a")
+                || rule.major.is_some_and(|n| !(-1..=4095).contains(&n))
+                || rule.minor.is_some_and(|n| !(-1..=1048575).contains(&n))
+            {
+                return Err("invalid device access rule".into());
+            }
+        }
         if r.memory.limit.is_some_and(|v| v < -1 || v == 0)
             || r.pids.as_ref().is_some_and(|p| p.limit < -1)
             || r.cpu.quota.is_some_and(|v| v < -1 || v == 0)

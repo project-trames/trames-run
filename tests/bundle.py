@@ -177,8 +177,22 @@ class Bundle(unittest.TestCase):
         self.spec = copy.deepcopy(self.template)
         self.spec['process']['args'] = ['/does/not/exist']
         self.save()
-        self.call('run', *self.opts, self.name, code=None)
+        bad_pid = self.base / 'failed.pid'
+        self.call('run', *self.opts, '--pid-file', bad_pid, self.name, code=None)
+        self.assertFalse(bad_pid.exists())
         self.assertFalse((self.state / self.name).exists())
+
+    def test_interrupted_state_publication(self):
+        path = self.state / self.name
+        path.mkdir(mode=0o700, parents=True)
+        (path / '.trames-123.tmp').write_bytes(b'partial')
+        self.call('delete', '-f', self.name)
+        self.assertFalse(path.exists())
+        self.create()
+        (path / '.trames-456.tmp').write_bytes(b'partial')
+        self.call('delete', '-f', self.name)
+        self.assertFalse(path.exists())
+        self.call('run', *self.opts, self.name, code=37)
 
     def test_duplicate_create_and_crash(self):
         def once(_):
@@ -223,6 +237,48 @@ class Bundle(unittest.TestCase):
         self.assertIn(b'child', r.stdout)
         self.assertNotIn(b'unexpected', r.stdout)
         self.assertIn(b'fork', r.stderr)
+
+    def test_rlimits_and_device_rules(self):
+        self.spec['process']['rlimits'] = [{'type':'RLIMIT_NOFILE','soft':19,'hard':31}]
+        self.spec['linux']['devices'] = [
+            {'type':'c', 'major':1, 'minor':3, 'path':'/dev/another-null',
+             'fileMode':0o666, 'uid':0, 'gid':0}]
+        self.spec['linux']['resources'] = {'devices': [
+            {'allow': False, 'access':'rwm'},
+            {'allow': True, 'type':'c', 'major':1, 'minor':3, 'access':'rw'},
+            {'allow': False, 'type':'c', 'major':1, 'minor':3, 'access':'w'}]}
+        self.save('ulimit -Sn; ulimit -Hn; cat /dev/another-null; '
+                  'if echo forbidden > /dev/null; then exit 41; fi; '
+                  'if head -c1 /dev/zero; then exit 42; fi; '
+                  'if ulimit -Sn 32; then exit 43; fi; /bin/sh -c "ulimit -Sn"')
+        r = self.call('run', *self.opts, self.name)
+        self.assertEqual(r.stdout.splitlines(), [b'19', b'31', b'19'])
+        self.assertGreaterEqual(r.stderr.count(b'Operation not permitted'), 2)
+        self.spec['process']['rlimits'][0]['hard'] = 12
+        self.save()
+        self.create(code=None)
+
+    def test_pinned_regular_bind(self):
+        original = self.base / 'config'
+        moved = self.base / 'config-moved'
+        original.write_text('original')
+        self.spec['mounts'] += [
+            {'type': 'bind', 'source': str(original), 'destination': '/etc/hosts',
+             'options': ['rbind', 'ro', 'noexec']},
+            {'source': str(original), 'destination': '/tmp/bound/config',
+             'options': ['bind', 'rw']}]
+        self.save('cat /etc/hosts; if echo bad > /etc/hosts; then exit 9; fi; '
+                  'printf changed > /tmp/bound/config; cat /etc/hosts')
+        self.create()
+        original.rename(moved)
+        original.write_text('replacement')
+        self.call('start', self.name)
+        self.assertEqual(self.call('wait', self.name).stdout, b'0\n', self.log.read_bytes())
+        self.assertTrue(self.log.read_bytes().startswith(b'original'))
+        self.assertTrue(self.log.read_bytes().endswith(b'changed'))
+        self.assertEqual(moved.read_text(), 'changed')
+        self.assertEqual(original.read_text(), 'replacement')
+        self.assertEqual((self.rootfs / 'tmp/bound/config').read_bytes(), b'')
 
     def test_readonly_and_volatile_mounts(self):
         grant = self.base / 'grant'

@@ -103,15 +103,7 @@ impl Sandbox {
             match op {
                 control::START => {
                     self.start = Some(peer);
-                    let result = self.execute();
-                    if let Some(peer) = self.start.take() {
-                        let message = result
-                            .as_ref()
-                            .err()
-                            .map_or("execution did not start".into(), |e| e.to_string());
-                        let _ = control::reply(&peer, Err(message));
-                    }
-                    return result;
+                    return self.execute();
                 }
                 0 => {
                     let _ = control::reply(&peer, Ok(()));
@@ -131,6 +123,21 @@ impl Sandbox {
                 }
             }
         }
+    }
+
+    pub fn finish(&mut self, result: &Result<u8>) -> Result {
+        // A failed start wakes a caller that may immediately reap us. Publish
+        // the final state before replying, including on image lookup failure.
+        self.record.stop(Some(*result.as_ref().unwrap_or(&1)));
+        self.dir.save(&self.record)?;
+        if let Some(peer) = self.start.take() {
+            let message = result
+                .as_ref()
+                .err()
+                .map_or_else(|| "execution did not start".into(), |e| e.to_string());
+            let _ = control::reply(&peer, Err(message));
+        }
+        Ok(())
     }
 
     fn execute(&mut self) -> Result<u8> {
@@ -174,7 +181,11 @@ impl Sandbox {
             &self.dir.entry("control.sock"),
             p.env.clone(),
         )?);
-        match runtime.run(self, u64::MAX) {
+        let mut policy = trames_session::ProcessPolicy::default();
+        for r in &p.rlimits {
+            policy.limits.push((r.resource()?, (r.soft, r.hard)));
+        }
+        match runtime.run_with_policy(self, u64::MAX, policy) {
             Ok(exit) => Ok(exit.code),
             Err(trames_session::RuntimeError::Cancelled) if self.cancel => Ok(137),
             Err(e) => Err(e.into()),
@@ -237,7 +248,7 @@ impl GuestOutput for Sandbox {
         if let Some(signals) = &self.signals {
             signals.drain();
         }
-        let before = self.control.pending();
+        let before = self.control.generation();
         if let Some((peer, op)) = self.control.next()? {
             let result = self.handle(op).map_err(|e| e.to_string());
             let _ = control::reply(&peer, result);
@@ -245,7 +256,7 @@ impl GuestOutput for Sandbox {
                 wake.notify();
             }
         }
-        if before != self.control.pending() {
+        if before != self.control.generation() {
             if let Some(wake) = &self.wake {
                 wake.notify();
             }

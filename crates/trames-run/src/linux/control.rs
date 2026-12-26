@@ -42,6 +42,7 @@ pub fn request(dir: &Directory, op: u8) -> Result {
 pub struct Control {
     socket: UnixListener,
     peers: Vec<UnixStream>,
+    generation: u64,
 }
 impl Control {
     pub fn bind(dir: &Directory) -> Result<Self> {
@@ -50,6 +51,7 @@ impl Control {
         Ok(Self {
             socket,
             peers: vec![],
+            generation: 0,
         })
     }
     pub fn interest(&self, wait: &mut HostWait) -> io::Result<()> {
@@ -59,14 +61,15 @@ impl Control {
         }
         Ok(())
     }
-    pub fn pending(&self) -> usize {
-        self.peers.len()
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
     pub fn next(&mut self) -> io::Result<Option<(UnixStream, u8)>> {
         match self.socket.accept() {
             Ok((peer, _)) => {
                 peer.set_nonblocking(true)?;
                 self.peers.push(peer);
+                self.generation = self.generation.wrapping_add(1);
             }
             Err(e)
                 if matches!(
@@ -90,6 +93,7 @@ impl Control {
                 }
                 _ => {
                     self.peers.swap_remove(i);
+                    self.generation = self.generation.wrapping_add(1);
                 }
             }
         }

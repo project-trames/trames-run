@@ -134,7 +134,16 @@ fn list(root: &Path, json: bool) -> Result<u8> {
 
 fn delete(dir: &Directory, force: bool) -> Result {
     dir.lock()?;
-    let rec = dir.record()?;
+    let rec = match dir.record() {
+        Err(e)
+            if force
+                && e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return dir.remove()
+        }
+        r => r?,
+    };
     if !force {
         rec.state.status.transition(Operation::Delete)?;
     }
@@ -185,6 +194,12 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
                 if libc::setsid() == -1
                     || libc::dup2(child_fd, 3) == -1
                     || libc::fcntl(3, libc::F_SETFD, 0) == -1
+                    || libc::syscall(
+                        libc::SYS_close_range,
+                        4u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) == -1
                 {
                     return Err(io::Error::last_os_error());
                 }
@@ -196,11 +211,11 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
         pipe.write_all(&serde_json::to_vec(&request)?)?;
         pipe.shutdown(std::net::Shutdown::Write)?;
         control::response(&pipe)?;
-        if let Some(path) = cli.pid_file.as_deref() {
-            state::atomic_write(path, child.as_ref().unwrap().id().to_string().as_bytes())?;
-        }
         if cli.command == "run" {
             control::request(&dir, control::START)?;
+        }
+        if let Some(path) = cli.pid_file.as_deref() {
+            state::atomic_write(path, child.as_ref().unwrap().id().to_string().as_bytes())?;
         }
         Ok(())
     })();
@@ -208,7 +223,9 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
         if let Some(mut child) = child {
             reap(&mut child)
         }
-        let _ = dir.remove();
+        if let Err(cleanup) = dir.remove() {
+            return Err(format!("{e} (rollback failed: {cleanup})").into());
+        }
         return Err(e);
     }
     dir.unlock()?;
@@ -276,8 +293,7 @@ pub fn boot() -> Result<u8> {
             control::reply(&pipe, Ok(()))?;
             drop(pipe);
             let result = sandbox.run();
-            sandbox.record.stop(Some(*result.as_ref().unwrap_or(&1)));
-            sandbox.dir.save(&sandbox.record)?;
+            sandbox.finish(&result)?;
             result
         }
     }

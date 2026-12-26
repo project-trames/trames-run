@@ -204,6 +204,20 @@ impl Directory {
     }
     pub fn remove(&self) -> Result {
         self.lock()?;
+        // SIGKILL can interrupt a state replacement before rename. Only
+        // remove the exact runtime-owned temporary name pattern.
+        for entry in fs::read_dir(self.entry("."))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|n| n.strip_prefix(".trames-"))
+                .and_then(|n| n.strip_suffix(".tmp"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
         for name in [
             "control.sock",
             "control.exec",

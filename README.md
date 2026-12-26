@@ -17,6 +17,8 @@ container engine.
 ## Build on Linux
 
 Use the pinned nightly, a native C toolchain, Python 3 and a 4 KiB page host.
+The Linux host must provide KVM, pidfds, openat2, close_range with
+CLOSE_RANGE_CLOEXEC, and procfs.
 The shared Runtime verifies its matching guest CLI artifact at build time.
 
 ```sh

@@ -25,3 +25,11 @@ python3 tests/bundle.py --binary target/debug/trames-run --rootfs /path/to/alpin
 | amd64 | `27694aaa55fd7a9e3ef596e0ad4eb66802308bb20172b17030cd5f4d8ae9bac2` | `2cbdd4feba13c830acfc1b5ad94daf4d9b72237b9c27fddae39f4a15cbc7e06c` |
 
 边界为直接操作 OCI bundle、默认 Hosted、普通用户有权打开 /dev/kvm 和 bundle。此轮没有验证完整 Runtime Spec、引擎接入、Guest 后端和不受信任工作负载。
+
+## 第二轮 · 文件与进程授权
+
+共享 Runtime `8c50d46d655270298a75a26a7126dc1eeaa907c1`。相同 Alpine、构建方式与两台主机。aarch64 的 1、2、6 CPU 和 amd64 的 2 CPU 各通过 14/14。新增验证包括单文件只读和可写别名、创建后宿主更名、原路径替换、进程软硬上限、按序更新的设备访问掩码和中断恢复。Linux 的 HostFS 与 BPF 验证共 65 项，Apple 共 55 项。两端的进程资源限制各通过 8 项。
+
+aarch64 使用 runc 1.3.4 的 `runc spec` 生成原始配置，在现成 Alpine 根目录上运行 `trames-run run --cpus 2 orig`。交互 shell 报 PID 1，`ulimit -Sn` 和 `ulimit -Hn` 都返回 1024，`exit 37` 回传 37。未修改生成的 config.json。另连续执行不存在的入口 75 次，同一 ID 均可立即重用。
+
+此前的一次失败启动中，CLI 在沙盒原子替换停止状态前收到错误并回收进程，目录内遗留临时文件。现在错误回复在落盘之后，强制清理也可处理状态尚未发布的目录。
