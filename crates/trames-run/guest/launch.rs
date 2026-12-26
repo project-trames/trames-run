@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Statically linked inside the freestanding Session, never loaded from a bundle.
-use super::{arena, commands, disk, launch::Launch, word};
+use super::{arena, commands, cpu, disk, launch::Launch, word};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use trames_oci::Spec;
 use trames_run_kernel as policy;
@@ -8,7 +8,7 @@ use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
 use trames_vfs::{fuse::NativeFilesystem, NetworkMode, Vfs};
 
 type Result<T = ()> = core::result::Result<T, Box<dyn core::error::Error>>;
-pub(super) const MAGIC: &[u8] = b"TRMESOC1";
+pub(super) const MAGIC: &[u8] = b"TRMESOC3";
 struct Sources<I> {
     devices: I,
     directories: alloc::vec::IntoIter<bool>,
@@ -30,7 +30,7 @@ impl<I: Iterator<Item = Arc<dyn NativeFilesystem>>> policy::Grants for Sources<I
 }
 
 pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions) -> Result<Launch> {
-    let (spec, directories): (Spec, Vec<bool>) =
+    let (spec, directories, mut state): (Spec, Vec<bool>, Option<trames_oci::State>) =
         serde_json::from_slice(&transport.bytes()[MAGIC.len()..])?;
     drop(transport);
     if directories.first() != Some(&true) || directories.len() as u64 != word(59) {
@@ -45,15 +45,13 @@ pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions)
     let mut v = Vfs::default();
     v.set_storage_limits(trames_vfs::StorageLimits::memory_capacity(arena::usage().0))?;
     v.configure_local_fabric(NetworkMode::Loopback)?;
-    let mut v = policy::prepare(v, &spec, &mut sources)?;
+    let policy::Mounts {
+        root: mut v,
+        staging,
+    } = policy::prepare(v, &spec, &mut sources)?;
     if sources.directories.len() != 0 {
         return Err("unclaimed rootfs grants".into());
     }
-    let p = spec
-        .process
-        .as_ref()
-        .ok_or("no process specified in config.json")?;
-    let (file, argv) = policy::process(&mut v, p)?;
     let total = spec
         .linux
         .resources
@@ -62,6 +60,32 @@ pub(super) fn load(transport: arena::BootInput<'_>, mut options: RuntimeOptions)
         .filter(|&n| n > 0)
         .map(|n| n as usize);
     options.memory_limits = MemoryLimits::configured(None, total)?;
+    let run = |v: &Vfs, state: &trames_oci::State| {
+        policy::hooks::run::<cpu::User>(
+            v,
+            state,
+            &spec.hooks,
+            options,
+            trames_linux::GuestOutput::host_memory_source(&super::Console::default()),
+        )
+    };
+    if let Some(setup) = staging {
+        run(&setup, state.as_ref().ok_or("missing OCI hook state")?)?;
+        drop(setup);
+        // This synchronous doorbell precedes console attachment. The
+        // monitor acknowledges it by resuming CPU 0 only after START.
+        super::time::notify_console();
+    }
+    let p = spec
+        .process
+        .as_ref()
+        .ok_or("no process specified in config.json")?;
+    if !spec.hooks.start_container.is_empty() {
+        let state = state.as_mut().ok_or("missing OCI hook state")?;
+        state.status = state.status.transition(trames_oci::Operation::Ready)?;
+        run(&v, state)?;
+    }
+    let (file, argv) = policy::process(&mut v, p)?;
     let session = Runtime::load_file_with_options(file, &argv, &p.env, v, options)?;
     Ok(Launch {
         session,

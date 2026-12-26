@@ -32,6 +32,7 @@ pub struct Sandbox {
     policy: ProcessPolicy,
     cpus: usize,
     control: Control,
+    create: Option<UnixStream>,
     start: Option<UnixStream>,
     exec: Option<Server>,
     console: Arc<dyn ConsoleIo>,
@@ -42,22 +43,23 @@ pub struct Sandbox {
     cancel: bool,
 }
 
+fn options(init: &Init) -> Result<RuntimeOptions> {
+    let total = init
+        .spec
+        .linux
+        .resources
+        .memory
+        .limit
+        .filter(|&n| n > 0)
+        .map(|n| n as usize);
+    Ok(RuntimeOptions {
+        memory_limits: MemoryLimits::configured(None, total)?,
+        ..Default::default()
+    })
+}
+
 impl Sandbox {
-    pub fn prepare(init: Init, dir: Directory, record: Record) -> Result<Self> {
-        let hooks = &init.spec.hooks;
-        if [
-            &hooks.create_runtime,
-            &hooks.create_container,
-            &hooks.prestart,
-            &hooks.start_container,
-            &hooks.poststart,
-            &hooks.poststop,
-        ]
-        .iter()
-        .any(|list| !list.is_empty())
-        {
-            return Err("unsupported OCI hook".into());
-        }
+    pub fn prepare(mut init: Init, dir: Directory, record: Record) -> Result<Self> {
         let doctor = trames_kvm::Doctor::inspect();
         doctor.require_probe()?;
         if init
@@ -84,9 +86,24 @@ impl Sandbox {
             .launch
             .cpus
             .unwrap_or_else(|| available.min(cap.unwrap_or(available)));
+        super::hooks::create(&record.state, &init.spec.hooks)?;
+        init.spec.hooks.prestart.clear();
+        init.spec.hooks.create_runtime.clear();
         let engine = match init.launch.backend {
-            Backend::Hosted => Engine::Hosted(Box::new(rootfs::prepare(&init)?)),
-            Backend::Guest => Engine::Guest(guest::Prepared::open(&init, cpus)?),
+            Backend::Hosted => {
+                let mounts = rootfs::prepare(&init)?;
+                if let Some(setup) = mounts.staging {
+                    crate::kernel::hooks::run::<trames_kvm::Cpu>(
+                        &setup,
+                        &record.state,
+                        &init.spec.hooks,
+                        options(&init)?,
+                        trames_linux::native_memory_source(),
+                    )?;
+                }
+                Engine::Hosted(Box::new(mounts.root))
+            }
+            Backend::Guest => Engine::Guest(guest::Prepared::open(&init, &record.state, cpus)?),
         };
         let control = Control::bind(&dir)?;
         if let Some(path) = &init.launch.console_socket {
@@ -106,6 +123,7 @@ impl Sandbox {
             control,
             exec: None,
             console,
+            create: None,
             start: None,
             signals: None,
             window: None,
@@ -123,25 +141,46 @@ impl Sandbox {
         Ok(())
     }
 
-    pub fn run(&mut self) -> Result<u8> {
+    pub fn run(&mut self, pipe: UnixStream) -> Result<u8> {
+        self.create = Some(pipe);
+        let engine = self.engine.take().ok_or("already started")?;
+        // Only createContainer needs a running VM at create. Other guests
+        // defer all RAM setup and vCPU creation until the START request.
+        if !matches!(engine, Engine::Guest(_)) || self.init.spec.hooks.create_container.is_empty() {
+            if let Some(code) = self.ready()? {
+                return Ok(code);
+            }
+        }
+        self.execute(engine)
+    }
+
+    fn ready(&mut self) -> Result<Option<u8>> {
+        self.transition(Operation::Ready)?;
+        let pipe = self
+            .create
+            .take()
+            .ok_or("duplicate create acknowledgment")?;
+        control::reply(&pipe, Ok(()))?;
+        drop(pipe);
         loop {
             let (peer, op) = self.control.blocking()?;
             match op {
                 control::START => {
                     self.start = Some(peer);
-                    return self.execute();
+                    self.signals = Some(Signals::install()?);
+                    return Ok(None);
                 }
                 0 => {
                     let _ = control::reply(&peer, Ok(()));
                 }
                 9 | control::KILL_ALL => {
                     let _ = control::reply(&peer, Ok(()));
-                    return Ok(137);
+                    return Ok(Some(137));
                 }
                 1..=control::MAX_SIGNAL => {
                     let _ = control::reply(&peer, Ok(()));
                     if !matches!(op, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28) {
-                        return Ok(128 + op);
+                        return Ok(Some(128 + op));
                     }
                 }
                 _ => {
@@ -156,7 +195,7 @@ impl Sandbox {
         // the final state before replying, including on image lookup failure.
         self.record.stop(Some(*result.as_ref().unwrap_or(&1)));
         self.dir.save(&self.record)?;
-        if let Some(peer) = self.start.take() {
+        if let Some(peer) = self.start.take().or_else(|| self.create.take()) {
             let message = result
                 .as_ref()
                 .err()
@@ -174,9 +213,8 @@ impl Sandbox {
         }
         Ok(())
     }
-    fn execute(&mut self) -> Result<u8> {
-        self.signals = Some(Signals::install()?);
-        let mut vfs = match self.engine.take().ok_or("already started")? {
+    fn execute(&mut self, engine: Engine) -> Result<u8> {
+        let mut vfs = match engine {
             Engine::Guest(prepared) => return guest::execute(self, prepared),
             Engine::Hosted(vfs) => *vfs,
         };
@@ -187,13 +225,15 @@ impl Sandbox {
             .as_ref()
             .ok_or("no process specified in config.json")?;
 
+        let options = options(&self.init)?;
+        crate::kernel::hooks::run::<trames_kvm::Cpu>(
+            &vfs,
+            &self.record.state,
+            &self.init.spec.hooks,
+            options,
+            self.host_memory_source(),
+        )?;
         let (file, argv) = crate::kernel::process(&mut vfs, p)?;
-        let limits = &self.init.spec.linux.resources;
-        let total = limits.memory.limit.filter(|&n| n > 0).map(|n| n as usize);
-        let options = RuntimeOptions {
-            memory_limits: MemoryLimits::configured(None, total)?,
-            ..Default::default()
-        };
         let mut runtime =
             Runtime::<trames_kvm::Cpu>::load_file_with_options(file, &argv, &p.env, vfs, options)?;
         runtime.cpu_count = self.cpus;

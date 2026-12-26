@@ -89,6 +89,13 @@ and `--env KEY=value` before the ID. A detached exec publishes a waitable relay
 PID only after the common kernel has admitted the command. A detached terminal
 also requires a console socket.
 
+Check `trames-run features` for the supported configuration keys. Review
+hooks before running a bundle. `prestart`, `createRuntime`, `poststart` and
+`poststop` can execute **host programs as the runtime caller**. The two
+container hooks run through Trames. `createContainer` sees the mounted tree
+under `/rootfs` and runs a pinned executable from the runtime namespace.
+`startContainer` resolves its executable inside the final container root.
+
 ## Engine smoke tests
 
 For an isolated test engine with the runtime already registered, use a trusted
@@ -114,7 +121,8 @@ python3 tests/residency.py --binary target/release/trames-run --rootfs bundle/ro
 
 See [architecture and limits](docs/architecture.md) and the
 [Hosted results](docs/validation/hosted-oci-20261226.md) and
-[dual-backend results](docs/validation/guest-oci-20261226.md). The OCI v1.2 target
+[dual-backend results](docs/validation/guest-oci-20261226.md), plus
+[hooks and feature reporting](docs/validation/oci-hooks-20261226.md). The OCI v1.2 target
 is a work in progress. Use trusted bundles and workloads only. In particular,
 the current file grants and host process restrictions have not been qualified
 for running untrusted workloads. Avoid granting host secrets or the runtime

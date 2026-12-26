@@ -31,6 +31,24 @@
 5. 沙盒用原子替换发布 `state.json`。除 OCI 字段外，内部记录还有启动标识、宿主进程出生时间、后端与退出码。对外 `state` 单独序列化。pidfd 用于等待与必要的强制终止，宿主 PID 复用或沙盒崩溃后不能向其他进程发信号。非正常死亡且没有退出记录时不伪造成功。
 6. 普通 `delete` 只接受 `stopped`。`delete --force` 是清理扩展。`run` 复用相同路径，前台模式等待并删除。独立的 `wait` 不保留额外服务进程。
 
+## 生命周期钩子与特性发现
+
+`trames-run features` 输出可供引擎读取的 JSON。其版本号表示能解析的配置版本范围。具体机器的 KVM、路径与设备授权仍在创建时检查。
+
+钩子顺序与状态按 [OCI 1.2 生命周期](https://github.com/opencontainers/runtime-spec/blob/v1.2.0/runtime.md) 和 [配置中的 Hooks](https://github.com/opencontainers/runtime-spec/blob/v1.2.0/config.md#posix-platform-hooks) 实现。每个钩子从标准输入读取一次公开的 OCI 状态，容器应用有独立的标准流。内部记录不会通过 `state` 或钩子输入公开。
+
+| 阶段 | 路径与执行环境 | 输入状态 |
+| --- | --- | --- |
+| `prestart`、`createRuntime` | 宿主路径，由运行时以调用者身份执行 | creating |
+| `createContainer` | 运行时固定单个只读可执行文件，Trames 在切根前的挂载树执行 | creating |
+| `startContainer` | 路径查找与执行都在切根后的容器内 | created |
+| `poststart` | 宿主，在应用成功启动后通知 | running |
+| `poststop` | 宿主，在删除或创建失败回滚后通知 | stopped |
+
+`createContainer` 可以在 `/rootfs` 看到最终容器挂载，包括 tmpfs。临时根的 `/bin`、`/sbin`、`/lib`、`/lib64` 和 `/usr` 指向镜像中的同名目录。选择同架构静态程序或镜像提供解释器和库的程序。钩子不会自动获得宿主的库目录。Guest 在需要此阶段时提前启动，钩子完成后让启动 CPU 在一次设备退出中等待 `start`，临时挂载保留在同一台虚机内。
+
+同一阶段按数组顺序调用，超时以秒计。创建或启动阶段失败会阻止应用启动。`poststart`、`poststop` 失败记录警告并继续后续通知。仅对可信 bundle 启用运行时，尤其要审核所有在宿主执行的钩子及其环境。宿主钩子拥有运行时调用者本身的权限。
+
 ## 首批配置范围
 
 - 支持解包目录、只读 rootfs、目录与普通文件 bind、按声明顺序装配的 proc、sysfs、tmpfs、devpts、mqueue 与 cgroup2。路径通过 Guest VFS 解析，宿主 bind 来源必须由调用方明确授权。打开来源时通过 openat2 禁止魔术链接，先检查类型，再向 VFS 交付独立文件句柄。单文件挂载只持有该 inode，不授予其父目录。
@@ -43,7 +61,7 @@
 
 ## 后续交付
 
-1. 完善容器资源限制、宿主授权、hooks、seccomp和故障恢复。
+1. 完善容器资源限制、宿主授权、seccomp 和故障恢复。
 2. 扩展长时间、多容器和真实服务负载下的驻留、回收与延迟测量。
 3. 继续验证 Docker 和 Podman 的终端和资源统计。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。端口发布、DNS、宿主限额与统计分别验收。
 4. 按授权接入 GPU。专用 containerd shim 与 Kubernetes 多容器 Pod 共享沙盒后续单独验证。保留各容器独立根目录、PID 语义和子组额度。

@@ -3,6 +3,7 @@ mod console;
 mod control;
 use trames_cli_common::{signals::Signals, terminal::RawTerminal};
 mod exec;
+mod hooks;
 mod rootfs;
 mod sandbox;
 mod state;
@@ -65,7 +66,7 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             );
         }
         "delete" => delete(&dir, cli.force)?,
-        "start" => control::request(&dir, control::START)?,
+        "start" => start(&dir)?,
         "pause" => control::request(&dir, control::PAUSE)?,
         "resume" => control::request(&dir, control::RESUME)?,
         "kill" => {
@@ -132,6 +133,13 @@ fn list(root: &Path, json: bool) -> Result<u8> {
     Ok(0)
 }
 
+fn start(dir: &Directory) -> Result {
+    let record = dir.record()?;
+    control::request(dir, control::START)?;
+    hooks::started(record);
+    Ok(())
+}
+
 fn delete(dir: &Directory, force: bool) -> Result {
     dir.lock()?;
     let rec = match dir.record() {
@@ -154,7 +162,7 @@ fn delete(dir: &Directory, force: bool) -> Result {
         }
         state::wait_exit(&pid)?;
     }
-    dir.remove()
+    hooks::remove(dir, Some(rec))
 }
 
 fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
@@ -187,7 +195,7 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
         child = Some(boot);
         send_init(&mut pipe, &request)?;
         if cli.command == "run" {
-            control::request(&dir, control::START)?;
+            start(&dir)?;
         }
         if let Some(path) = cli.pid_file.as_deref() {
             state::atomic_write(path, child.as_ref().unwrap().id().to_string().as_bytes())?;
@@ -198,7 +206,7 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
         if let Some(mut child) = child {
             reap(&mut child)
         }
-        if let Err(cleanup) = dir.remove() {
+        if let Err(cleanup) = hooks::remove(&dir, dir.record().ok()) {
             return Err(format!("{e} (rollback failed: {cleanup})").into());
         }
         return Err(e);
@@ -210,7 +218,7 @@ fn launch(cli: Cli, root: PathBuf) -> Result<u8> {
     let mut child = child.unwrap();
     let code = wait_foreground(&dir, &mut child, signals.as_ref().unwrap())?;
     if dir.path.exists() {
-        dir.remove()?;
+        hooks::remove(&dir, Some(dir.record()?))?;
     }
     Ok(code)
 }
@@ -323,9 +331,7 @@ pub fn boot() -> Result<u8> {
             Ok(1)
         }
         Ok(mut sandbox) => {
-            control::reply(&pipe, Ok(()))?;
-            drop(pipe);
-            let result = sandbox.run();
+            let result = sandbox.run(pipe);
             sandbox.finish(&result)?;
             result
         }
@@ -333,7 +339,7 @@ pub fn boot() -> Result<u8> {
 }
 
 fn prepare(pipe: &UnixStream) -> Result<sandbox::Sandbox> {
-    let init: Init = serde_json::from_reader(pipe)?;
+    let mut init: Init = serde_json::from_reader(pipe)?;
     init.spec.validate()?;
     let dir = Directory::open(&init.root, &init.id)?;
     let state = State {
@@ -344,10 +350,9 @@ fn prepare(pipe: &UnixStream) -> Result<sandbox::Sandbox> {
         pid: Some(process::id()),
         annotations: init.spec.annotations.clone(),
     };
-    let record = Record::new(state, init.launch.backend)?;
+    let mut record = Record::new(state, init.launch.backend)?;
+    record.poststart = std::mem::take(&mut init.spec.hooks.poststart);
+    record.poststop = std::mem::take(&mut init.spec.hooks.poststop);
     dir.save(&record)?;
-    let mut sandbox = sandbox::Sandbox::prepare(init, dir, record)?;
-    sandbox.record.state.status = sandbox.record.state.status.transition(Operation::Ready)?;
-    sandbox.dir.save(&sandbox.record)?;
-    Ok(sandbox)
+    sandbox::Sandbox::prepare(init, dir, record)
 }

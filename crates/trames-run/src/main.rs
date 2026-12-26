@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![recursion_limit = "1024"]
 mod cli;
+mod features;
 #[cfg(target_os = "linux")]
 mod kernel;
 #[cfg(target_os = "linux")]
@@ -45,6 +46,7 @@ fn run(log: &mut cli::Log) -> Result<u8> {
             trames_oci::OCI_VERSION
         ),
         "spec" => cli.write_spec()?,
+        "features" => println!("{}", serde_json::to_string_pretty(&features::document())?),
         #[cfg(target_os = "linux")]
         _ => return linux::dispatch(cli),
         #[cfg(not(target_os = "linux"))]

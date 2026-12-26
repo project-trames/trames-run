@@ -66,6 +66,10 @@ pub struct Record {
     #[serde(flatten)]
     pub state: State,
     pub backend: Backend,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poststart: Vec<trames_oci::Hook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poststop: Vec<trames_oci::Hook>,
     pub owner: u32,
     pub birth: u64,
     pub boot_id: String,
@@ -107,6 +111,8 @@ impl Record {
             state,
             owner,
             backend,
+            poststart: vec![],
+            poststop: vec![],
             birth: process_birth(owner)?.ok_or("missing boot process")?,
             boot_id: boot_id()?,
             exit: None,

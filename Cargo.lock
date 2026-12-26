@@ -1065,11 +1065,13 @@ dependencies = [
  "serde",
  "serde_json",
  "trames-cli-common",
+ "trames-engine",
  "trames-host",
  "trames-kvm",
  "trames-linux",
  "trames-oci",
  "trames-session",
+ "trames-shared",
  "trames-vfs",
 ]
 

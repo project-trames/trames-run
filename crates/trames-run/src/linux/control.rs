@@ -33,7 +33,11 @@ pub fn response(socket: &UnixStream) -> Result {
 }
 pub fn request(dir: &Directory, op: u8) -> Result {
     let mut socket = UnixStream::connect(dir.entry("control.sock"))?;
-    socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+    // The hook policy can explicitly allow more than a minute or no
+    // deadline. Abandoning START midway would give a spurious failure.
+    if op != START {
+        socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+    }
     socket.write_all(&[op])?;
     socket.shutdown(std::net::Shutdown::Write)?;
     response(&socket)

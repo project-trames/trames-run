@@ -127,14 +127,17 @@ fn replenish(ram: &Ram, offset: usize) -> io::Result<()> {
 }
 
 impl Prepared {
-    pub fn open(init: &Init, cpus: usize) -> Result<Self> {
+    pub fn open(init: &Init, state: &trames_oci::State, cpus: usize) -> Result<Self> {
         if init.launch.network != Network::None {
             return Err("Guest networking requires a packet grant, use --network none".into());
         }
         let sources = Sources::open(init)?;
         let directories: Vec<_> = sources.0.iter().map(|g| g.directory).collect();
-        let mut payload = b"TRMESOC1".to_vec();
-        serde_json::to_writer(&mut payload, &(&init.spec, directories))?;
+        let mut payload = b"TRMESOC3".to_vec();
+        let hooks = &init.spec.hooks;
+        let state = (!hooks.create_container.is_empty() || !hooks.start_container.is_empty())
+            .then_some(state);
+        serde_json::to_writer(&mut payload, &(&init.spec, directories, state))?;
         let mut devices = Vec::new();
         for grant in sources.0 {
             devices.push(trames_vfs::export_host_grant(grant.file, grant.readonly)?);

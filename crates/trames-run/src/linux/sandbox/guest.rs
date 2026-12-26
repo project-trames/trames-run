@@ -6,7 +6,7 @@ mod ports;
 use super::{control, Init, Result, Sandbox};
 use board::Board;
 pub(super) use board::Prepared;
-use std::{sync::mpsc, thread};
+use std::{io, sync::mpsc, thread};
 use trames_host::{multiplex::SIGNAL, resident::Relay};
 use trames_kvm::resident::{Device, Machine};
 use trames_linux::{GuestOutput, HostWait};
@@ -17,18 +17,21 @@ impl Drop for Stop<'_> {
         self.0.stop();
     }
 }
-type Completion = std::result::Result<u8, String>;
+enum Event {
+    Created(mpsc::SyncSender<()>),
+    Exit(std::result::Result<u8, String>),
+}
 
 pub(super) fn execute(sandbox: &mut Sandbox, prepared: Prepared) -> Result<u8> {
     let (board, processors) = prepared.boot(&sandbox.init)?;
     let mut wait = HostWait::new()?;
     let mut relay = Relay::default();
-    relay.bind(&sandbox.dir.entry("control.sock"))?;
     let (send, receive) = mpsc::channel();
     let result = thread::scope(|scope| -> Result<u8> {
         let _stop = Stop(&board.machine);
         for cpu in processors {
             let index = cpu.index();
+            let mut creating = sandbox.create.is_some() && index == 0;
             let wake = wait.wake();
             let send = send.clone();
             let b = &board;
@@ -38,6 +41,17 @@ pub(super) fn execute(sandbox: &mut Sandbox, prepared: Prepared) -> Result<u8> {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         cpu.run(|device| match device {
                             Device::Entropy => b.entropy(index),
+                            Device::Console if creating => {
+                                // Before console attachment the boot CPU can
+                                // only ring to signal completed create hooks.
+                                // Park in this synchronous exit. Dropping the
+                                // sender cancels the wait on every error path.
+                                creating = false;
+                                let (start, gate) = mpsc::sync_channel(0);
+                                send.send(Event::Created(start))
+                                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                                gate.recv().map_err(|_| io::ErrorKind::BrokenPipe.into())
+                            }
                             Device::Console => {
                                 wake.notify();
                                 Ok(())
@@ -52,7 +66,7 @@ pub(super) fn execute(sandbox: &mut Sandbox, prepared: Prepared) -> Result<u8> {
                         Ok(Err(e)) => Err(format!("vCPU {index}: {e}")),
                         Err(_) => Err(format!("vCPU {index} panicked")),
                     };
-                    let _ = send.send(result);
+                    let _ = send.send(Event::Exit(result));
                     wake.notify();
                 })?;
         }
@@ -62,6 +76,10 @@ pub(super) fn execute(sandbox: &mut Sandbox, prepared: Prepared) -> Result<u8> {
     if sandbox.cancel {
         return Ok(137);
     }
+    // A signal accepted while waiting for START has no guest exit record.
+    if result.is_ok() && sandbox.record.state.status == trames_oci::Status::Created {
+        return result;
+    }
     board.report(result)
 }
 fn monitor(
@@ -69,8 +87,23 @@ fn monitor(
     sandbox: &mut Sandbox,
     wait: &mut HostWait,
     relay: &mut Relay,
-    receive: mpsc::Receiver<Completion>,
+    receive: mpsc::Receiver<Event>,
 ) -> Result<u8> {
+    if sandbox.create.is_some() {
+        match receive.recv()? {
+            Event::Created(start) => {
+                if let Some(code) = sandbox.ready()? {
+                    return Ok(code);
+                }
+                start.send(())?;
+            }
+            Event::Exit(Err(e)) => return Err(e.into()),
+            Event::Exit(Ok(code)) => {
+                return Err(format!("kernel exited with {code} during create").into())
+            }
+        }
+    }
+    relay.bind(&sandbox.dir.entry("control.sock"))?;
     loop {
         wait.begin();
         sandbox.host_interest(wait)?;
@@ -110,11 +143,12 @@ fn monitor(
         let complete = receive.try_recv();
         progress |= ports::pump(board, sandbox, wait, relay)?;
         match complete {
-            Ok(Ok(code)) if sandbox.start.is_none() => return Ok(code),
-            Ok(Ok(code)) => {
+            Ok(Event::Exit(Ok(code))) if sandbox.start.is_none() => return Ok(code),
+            Ok(Event::Exit(Ok(code))) => {
                 return Err(format!("kernel exited with {code} before starting init").into())
             }
-            Ok(Err(e)) => return Err(e.into()),
+            Ok(Event::Exit(Err(e))) => return Err(e.into()),
+            Ok(Event::Created(_)) => return Err("duplicate guest create acknowledgment".into()),
             Err(mpsc::TryRecvError::Disconnected) => {
                 return Err("all guest CPUs went offline".into())
             }

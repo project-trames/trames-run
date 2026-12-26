@@ -7,6 +7,7 @@ use trames_oci::{validate_id, Spec, OCI_VERSION};
 pub const HELP: &str = "\
 Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
 
+  features                            Print OCI runtime features as JSON
   spec [-b BUNDLE]                    Write a new config.json for rootfs/
   create [-b BUNDLE] [OPTIONS] ID      Prepare a container without running argv
   start ID                             Start the configured guest process
@@ -232,6 +233,7 @@ impl Cli {
         if !matches!(
             cmd,
             "spec"
+                | "features"
                 | "run"
                 | "create"
                 | "start"
@@ -246,7 +248,7 @@ impl Cli {
         ) {
             return Err(format!("unknown or missing command {cmd:?}. See --help").into());
         }
-        if matches!(cmd, "spec" | "list") {
+        if matches!(cmd, "spec" | "list" | "features") {
             if !out.id.is_empty() {
                 return Err(format!("{cmd} takes no ID").into());
             }

@@ -15,6 +15,8 @@ serde_json = { workspace = true, features = ["std"] }
 libc.workspace = true
 trames-cli-common = { git = "https://github.com/project-trames/trames-cli", rev = "c457af64a1dc38c74a6b378f7e9e37256ddd9c3b" }
 trames-linux.workspace = true
+trames-shared = { path = "../../runtime/crates/trames-shared" }
+trames-engine = { path = "../../runtime/crates/trames-engine" }
 trames-vfs.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]

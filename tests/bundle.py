@@ -78,13 +78,175 @@ class Bundle(unittest.TestCase):
         info = json.loads(self.call('state', self.name).stdout)
         self.assertEqual(info['id'], self.name)
         self.assertEqual(info['bundle'], str(self.bundle))
-        self.assertEqual(info['annotations'], self.template['annotations'])
+        self.assertEqual(info['annotations'], self.spec['annotations'])
         self.assertEqual(info['status'], status)
         if status in ('running', 'created'):
             self.assertEqual(info['pid'], int(self.pidfile.read_text()))
         if status == 'stopped':
             self.assertNotIn('pid', info)
         return info
+
+    def test_features_and_runtime_hooks(self):
+        features = json.loads(self.call('features').stdout)
+        self.assertEqual(features['ociVersionMax'], '1.2.0')
+        self.assertTrue(features['linux']['seccomp']['enabled'])
+        self.assertFalse(features['linux']['apparmor']['enabled'])
+        self.assertIn('SECCOMP_FILTER_FLAG_TSYNC', features['linux']['seccomp']['supportedFlags'])
+        self.assertEqual(features['annotations']['org.trames.runtime.default'], 'hosted')
+        self.assertIn('createContainer', features['hooks'])
+        self.assertIn('startContainer', features['hooks'])
+        log = self.base / 'hooks'
+        log.write_text('')
+        hooks = self.spec['hooks'] = {}
+        for phase, names in [('prestart', ['early']), ('createRuntime', ['one', 'two']),
+                             ('poststart', ['warn', 'started']), ('poststop', ['warn', 'gone'])]:
+            self.assertIn(phase, features['hooks'])
+            hooks[phase] = [{
+                'path': '/bin/sh',
+                'args': ['shell', '-ec',
+                         'test "$0" = custom; test "$VALUE" = "a=b"; '
+                         'if test "$1" = warn; then exit 14; fi; '
+                         'printf "%s " "$1" >>"$2"; /bin/cat >>"$2"; '
+                         'if test "$1" = gone; then test ! -d "$3"; fi',
+                         'custom', name, str(log), str(self.state / self.name)],
+                'env': ['VALUE=a=b'], 'timeout': 5
+            } for name in names]
+        self.spec['annotations']['large'] = 'x' * 131072
+        self.save()
+        self.create()
+        state = self.state_is('created')
+        self.assertFalse(set(state) & {'poststart', 'poststop', 'hooks'})
+        pid = state['pid']
+        self.config.write_text('{}')
+        self.assertIn(b'warning: poststart[0]', self.call('start', self.name).stderr)
+        self.assertEqual(self.call('wait', self.name).stdout, b'37\n')
+        r = self.call('delete', self.name)
+        self.assertIn(b'warning: poststop[0]', r.stderr)
+        self.assertNotIn(b'warning: poststop[1]', r.stderr)
+        self.call('delete', '-f', self.name)
+        rows = [line.split(' ', 1) for line in log.read_text().splitlines()]
+        self.assertEqual([k for k, _ in rows], ['early', 'one', 'two', 'started', 'gone'])
+        for (k, raw), status in zip(rows, ['creating']*3 + ['running', 'stopped']):
+            state = json.loads(raw)
+            self.assertEqual(state['status'], status, k)
+            self.assertEqual(state['id'], self.name)
+            self.assertEqual(state['bundle'], str(self.bundle))
+            self.assertEqual(state['annotations'], self.spec['annotations'])
+            self.assertEqual(state.get('pid'), None if k == 'gone' else pid)
+
+    def test_hook_failure_cleanup_and_timeout(self):
+        marker = self.base / 'hook-failure'
+        marker.write_text('')
+        self.spec['hooks'] = {
+            'createRuntime': [{'path': '/bin/sh', 'args': ['sh', '-c', 'exit 8']},
+                              {'path': '/bin/sh', 'args': ['sh', '-c', 'echo bad >> "$0"', str(marker)]}],
+            'poststop': [{'path': '/bin/sh', 'args': ['sh', '-c', 'echo stopped >> "$0"', str(marker)]}]
+        }
+        self.save()
+        self.create(code=None)
+        self.assertIn(b'createRuntime[0]', self.log.read_bytes())
+        self.assertFalse((self.state / self.name).exists())
+        self.spec['hooks']['createRuntime'][0].update(
+            args=['sh', '-c', 'sleep 30 & wait'], timeout=1)
+        self.save()
+        start = time.monotonic()
+        self.create(code=None)
+        self.assertLess(time.monotonic() - start, 6)
+        self.assertIn(b'timeout', self.log.read_bytes())
+        self.assertEqual(marker.read_text(), 'stopped\nstopped\n')
+        self.assertFalse((self.state / self.name).exists())
+
+    def test_start_hooks_use_container_namespace(self):
+        first = '/tmp/oci-hook-state'
+        self.spec['hooks'] = {'startContainer': [
+            {'path': '/bin/sh', 'args': ['sh', '-ec',
+                'test "$VALUE" = "a b"; test -f /etc/alpine-release; '
+                'cat > /tmp/oci-hook-state; echo "$VALUE" > /dev/shm/flag; echo hidden'],
+             'env': ['PATH=/bin:/usr/bin', 'VALUE=a b'], 'timeout': 5},
+            {'path': '/bin/sh', 'args': ['sh', '-ec',
+                'test "$(cat /dev/shm/flag)" = "a b"; echo second >> /dev/shm/flag']}]}
+        self.save('test "$$" = 1; cat /dev/shm/flag; cat; exit 37')
+        payload = b'app\x00input\n'
+        result = self.call('run', *self.opts, self.name, data=payload, code=37)
+        state = json.loads((self.rootfs / first.lstrip('/')).read_bytes())
+        self.assertEqual((state['id'], state['status']), (self.name, 'created'))
+        self.assertEqual(result.stdout, b'a b\nsecond\n' + payload)
+        self.assertEqual(result.stderr, b'')
+
+    def test_start_hook_failure_and_timeout(self):
+        marker = self.rootfs / 'tmp/never'
+        for script in ('exit 6', 'sleep 30', 'while :; do :; done'):
+            with self.subTest(script=script):
+                self.spec['hooks'] = {'startContainer': [
+                    {'path': '/bin/sh', 'args': ['sh', '-ec', script], 'timeout': 1}]}
+                self.save('touch /tmp/never')
+                self.create()
+                self.state_is('created')
+                start = time.monotonic()
+                result = self.call('start', self.name, code=None)
+                self.assertLess(time.monotonic() - start, 6)
+                self.assertIn(b'startContainer[0]', result.stderr)
+                if not script.startswith('exit'):
+                    self.assertIn(b'timeout', result.stderr)
+                self.assertFalse(marker.exists())
+                self.state_is('stopped')
+                self.call('delete', self.name)
+
+    def test_create_hooks_before_pivot_and_start(self):
+        root = self.rootfs
+        exe = self.base / 'pinned-tool'
+        shutil.copy2(root / 'bin/busybox', exe)
+        mark = root / 'tmp/created-state'
+        mark.unlink(missing_ok=True)
+        init = root / 'tmp/started-state'
+        init.unlink(missing_ok=True)
+        hooks = self.spec['hooks'] = {}
+        hooks['createContainer'] = [
+            {'path': str(exe), 'args': ['sh', '-ec',
+                'test -d /rootfs/dev/shm; test ! -f /etc/alpine-release; '
+                'test -f /rootfs/etc/alpine-release; '
+                'test "$VALUE" = one; /bin/cat > /rootfs/tmp/created-state; '
+                'echo "$VALUE" > /rootfs/dev/shm/created'],
+             'env': ['VALUE=one'], 'timeout': 5},
+            {'path': str(exe), 'args': ['sh', '-ec',
+                'test -s /rootfs/tmp/created-state; echo two >> /rootfs/dev/shm/created']}]
+        hooks['startContainer'] = [
+            {'path': '/bin/sh', 'args': ['sh', '-ec',
+                'test ! -d /rootfs; test -s /dev/shm/created; '
+                '/bin/cat > /tmp/started-state; echo three >>/dev/shm/created']}]
+        self.save('test "$$" = 1; cat /dev/shm/created; exit 37')
+        self.create()
+        state = self.state_is('created')
+        self.assertEqual(json.loads(mark.read_bytes()), dict(state, status='creating'))
+        self.assertFalse(init.exists())
+        exe.unlink()
+        self.assertEqual(self.log.read_bytes(), b'')
+        self.call('start', self.name)
+        self.assertEqual(self.call('wait', self.name).stdout, b'37\n')
+        self.assertEqual(self.log.read_bytes(), b'one\ntwo\nthree\n')
+        self.assertEqual(json.loads(init.read_bytes()), state)
+        self.call('delete', self.name)
+
+    def test_create_hook_failure_and_early_delete(self):
+        exe = self.rootfs / 'bin/busybox'
+        marker = self.rootfs / 'tmp/create-never'
+        self.spec['hooks'] = {'createContainer': [
+            {'path': str(exe), 'args': ['sh', '-ec', 'exit 12']}]}
+        self.save('touch /tmp/create-never')
+        self.create(code=None)
+        self.assertIn(b'createContainer[0]', self.log.read_bytes())
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.state / self.name).exists())
+        self.spec['hooks']['createContainer'][0]['args'][-1] = 'exit 0'
+        self.save()
+        self.create()
+        self.state_is('created')
+        self.call('kill', self.name, '0')
+        self.call('kill', self.name, 'TERM')
+        self.assertEqual(self.call('wait', self.name).stdout, b'143\n')
+        self.call('delete', self.name)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.state / self.name).exists())
 
     def test_snapshot_and_last_status(self):
         self.save('echo "started $$"; exit 37')

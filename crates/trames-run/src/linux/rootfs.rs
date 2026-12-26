@@ -83,6 +83,18 @@ impl Sources {
                 readonly,
             });
         }
+        for (n, hook) in spec.hooks.create_container.iter().enumerate() {
+            let (file, directory) = grant(Path::new(&hook.path), true, false)
+                .map_err(|e| format!("createContainer[{n}] {}: {e}", hook.path))?;
+            if directory {
+                return Err(format!("createContainer[{n}] {} is a directory", hook.path).into());
+            }
+            grants.push_back(Grant {
+                file,
+                directory,
+                readonly: true,
+            });
+        }
         Ok(Self(grants))
     }
 }
@@ -101,7 +113,7 @@ impl kernel::Grants for Sources {
     }
 }
 
-pub fn prepare(init: &Init) -> Result<Vfs> {
+pub fn prepare(init: &Init) -> Result<kernel::Mounts> {
     let mut grants = Sources::open(init)?;
     let mut vfs = Vfs::default();
     match init.launch.network {

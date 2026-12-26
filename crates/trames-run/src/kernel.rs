@@ -23,6 +23,9 @@ use trames_vfs::{Credentials, DeviceGrant, Errno, Vfs, AT_FDCWD};
 
 type Result<T = ()> = core::result::Result<T, Box<dyn core::error::Error>>;
 
+#[path = "kernel/hooks.rs"]
+pub mod hooks;
+
 pub trait Grants {
     fn mount(&mut self, vfs: &mut Vfs, target: &[u8], readonly: bool) -> Result;
     fn is_directory(&self) -> Result<bool>;
@@ -130,7 +133,12 @@ pub fn validate(spec: &Spec) -> Result {
     Ok(())
 }
 
-pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Vfs> {
+pub struct Mounts {
+    pub root: Vfs,
+    pub staging: Option<Vfs>,
+}
+
+pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Mounts> {
     vfs.set_umask(0);
     if let Some(p) = &spec.process {
         for limit in &p.rlimits {
@@ -160,6 +168,10 @@ pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Vf
     }
     vfs.mkdir_at(AT_FDCWD, b"/rootfs", 0o755)?;
     grants.mount(&mut vfs, b"/rootfs", spec.root.readonly)?;
+
+    // Keep a separate fs context rooted at the staging tree until create
+    // hooks finish. Both contexts refer to the very same mount namespace.
+    let mut staging = (!spec.hooks.create_container.is_empty()).then(|| vfs.clone());
     vfs.chroot(b"/rootfs")?;
     vfs.chdir(b"/")?;
     for mount in &spec.mounts {
@@ -167,7 +179,10 @@ pub fn prepare(mut vfs: Vfs, spec: &Spec, grants: &mut impl Grants) -> Result<Vf
     }
     devices(&mut vfs, spec)?;
     protect(&mut vfs, spec)?;
-    Ok(vfs)
+    if let Some(setup) = &mut staging {
+        hooks::prepare(setup, grants, &spec.hooks.create_container)?;
+    }
+    Ok(Mounts { root: vfs, staging })
 }
 
 fn write_control(v: &mut Vfs, path: &str, value: &str) -> Result {
@@ -580,6 +595,21 @@ pub fn apply_process(v: &mut Vfs, p: &Process) -> Result {
     Ok(())
 }
 
+fn script_argv(
+    image: &Arc<trames_vfs::ExecutableFile>,
+    argv: &[String],
+    path: &str,
+) -> Result<Vec<String>> {
+    let mut argv = argv.to_vec();
+    if argv[0] != path {
+        let mut source = trames_vfs::ExecutableRead::new(image.clone())?;
+        if source.file_len() >= 2 && source.read_range(0..2)?.as_deref() == Some(b"#!") {
+            argv[0] = path.to_owned();
+        }
+    }
+    Ok(argv)
+}
+
 pub fn process(v: &mut Vfs, p: &Process) -> Result<(Arc<trames_vfs::ExecutableFile>, Vec<String>)> {
     apply_process(v, p)?;
     let name = &p.args[0];
@@ -606,11 +636,7 @@ pub fn process(v: &mut Vfs, p: &Process) -> Result<(Arc<trames_vfs::ExecutableFi
             Ok(image) => {
                 // ELF keeps the caller's argv[0]. A shebang interpreter needs
                 // the actual script path selected by the PATH search.
-                let mut argv = p.args.clone();
-                let mut source = trames_vfs::ExecutableRead::new(image.clone())?;
-                if source.file_len() >= 2 && source.read_range(0..2)?.as_deref() == Some(b"#!") {
-                    argv[0] = file;
-                }
+                let argv = script_argv(&image, &p.args, &file)?;
                 return Ok((image, argv));
             }
             Err(Errno(2 | 20)) => (),
