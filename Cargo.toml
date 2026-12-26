@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/trames-oci", "crates/trames-run"]
+exclude = ["runtime"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.101"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/project-trames/trames-run"
+
+[workspace.dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+libc = "=0.2.190"
+trames-oci = { path = "crates/trames-oci" }
+trames-kvm = { path = "runtime/crates/trames-kvm" }
+trames-session = { path = "runtime/crates/trames-session" }
+trames-linux = { path = "runtime/crates/trames-linux" }
+trames-vfs = { path = "runtime/crates/trames-vfs", features = ["hostfs"] }
+trames-host = { path = "runtime/crates/trames-host" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+
+[patch.crates-io]
+wayland-backend = { path = "runtime/vendor/wayland-backend" }
+wayland-sys = { path = "runtime/vendor/wayland-sys" }
+wayland-server = { path = "runtime/vendor/wayland-server" }
+wayland-scanner = { path = "runtime/vendor/wayland-scanner" }

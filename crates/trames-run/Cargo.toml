@@ -1,0 +1,31 @@
+[package]
+name = "trames-run"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+trames-oci.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+trames-cli-common = { git = "https://github.com/project-trames/trames-cli", rev = "be4f9a7de05904092ee4284905e57a92b7816307" }
+trames-linux.workspace = true
+trames-vfs.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+trames-kvm.workspace = true
+trames-session.workspace = true
+trames-host.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+trames-kvm = { workspace = true, features = ["guest-amd64"] }
+trames-session = { workspace = true, features = ["guest-amd64"] }
+trames-host = { workspace = true, features = ["guest-amd64"] }
+
+[lints]
+workspace = true

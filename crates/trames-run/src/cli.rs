@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write, path::PathBuf};
+use trames_oci::{validate_id, Spec, OCI_VERSION};
+
+pub const HELP: &str = "\
+Usage: trames-run [--root DIR] [--log FILE] [--log-format text|json] COMMAND
+
+  spec [-b BUNDLE]                    Write a new config.json for rootfs/
+  create [-b BUNDLE] [OPTIONS] ID      Prepare a container without running argv
+  start ID                             Start the configured guest process
+  run [-b BUNDLE] [-d] [OPTIONS] ID    Create, start and wait (or detach)
+  state ID | list [-f json]            Show OCI state
+  exec [-t] [--cwd DIR] [-e K=V] ID COMMAND [ARG ...]
+  kill ID [SIGNAL]                     Deliver a signal to guest PID 1
+  pause ID | resume ID                 Suspend or resume guest execution
+  wait ID                              Wait for exit and print the exit code
+  delete [-f] ID                       Delete stopped state, optionally force
+  --version | --help
+
+Launch options:
+  --backend hosted|guest               Kernel placement (default hosted)
+  --network none|direct|virtual|host   Network policy (default none)
+  --cpus N                             Limit virtual CPU slots
+  --pid-file PATH                      Atomically publish sandbox PID
+  --console-socket PATH                Send a PTY master to a Unix socket
+";
+
+#[derive(Debug, Default)]
+pub struct Log {
+    pub path: Option<PathBuf>,
+    pub json: bool,
+}
+impl Log {
+    pub fn error(&self, msg: &str) -> Result {
+        if let Some(path) = &self.path {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            if self.json {
+                writeln!(file, "{}", serde_json::json!({"level":"error","msg":msg}))?;
+            } else {
+                writeln!(file, "trames-run: {msg}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    #[default]
+    Hosted,
+    Guest,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    #[default]
+    None,
+    Direct,
+    Virtual,
+    Host,
+    Sandbox,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Launch {
+    pub backend: Backend,
+    pub network: Network,
+    pub cpus: Option<usize>,
+    pub console_socket: Option<PathBuf>,
+}
+#[derive(Debug, Default)]
+pub struct Cli {
+    pub root: Option<PathBuf>,
+    pub command: String,
+    pub bundle: PathBuf,
+    pub launch: Launch,
+    pub id: String,
+    pub pid_file: Option<PathBuf>,
+    pub detach: bool,
+    pub force: bool,
+    pub json: bool,
+    pub tty: bool,
+    pub cwd: Option<String>,
+    pub env: Vec<String>,
+    pub user: Option<String>,
+    pub process: Option<PathBuf>,
+    pub args: Vec<String>,
+    pub all: bool,
+}
+
+impl Cli {
+    pub fn parse(args: Vec<String>, log: &mut Log) -> Result<Self> {
+        let mut out = Self {
+            bundle: PathBuf::from("."),
+            ..Self::default()
+        };
+        let mut inputs = args.into_iter().peekable();
+        let mut literal = false;
+        let mut launch_opt = false;
+        let mut bundle_opt = false;
+        let mut exec_opt = false;
+        while let Some(arg) = inputs.next() {
+            if !literal && arg == "--" {
+                literal = true;
+                continue;
+            }
+            if !literal && arg.starts_with('-') && arg != "-" {
+                let (key, inline) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+                let mut val = || -> Result<String> {
+                    inline
+                        .map(str::to_owned)
+                        .or_else(|| inputs.next())
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| format!("expected value for {key}").into())
+                };
+                let flag = || -> Result<bool> {
+                    match inline {
+                        None | Some("true") => Ok(true),
+                        Some("false") => Ok(false),
+                        _ => Err(format!("invalid boolean for {key}").into()),
+                    }
+                };
+                match key {
+                    "-h" | "--help" => {
+                        out.command = "help".into();
+                        return Ok(out);
+                    }
+                    "-v" | "--version" => {
+                        out.command = "version".into();
+                        return Ok(out);
+                    }
+                    "--root" => out.root = Some(val()?.into()),
+                    "--log" => log.path = Some(val()?.into()),
+                    "--log-format" => {
+                        log.json = match val()?.as_str() {
+                            "json" => true,
+                            "text" => false,
+                            _ => return Err("invalid log format".into()),
+                        }
+                    }
+                    "--debug" => {
+                        flag()?;
+                    }
+                    "-b" | "--bundle" => {
+                        bundle_opt = true;
+                        out.bundle = val()?.into()
+                    }
+                    "--backend" => {
+                        launch_opt = true;
+                        out.launch.backend = match val()?.as_str() {
+                            "hosted" => Backend::Hosted,
+                            "guest" => Backend::Guest,
+                            _ => return Err("expected --backend hosted|guest".into()),
+                        }
+                    }
+                    "--network" => {
+                        launch_opt = true;
+                        out.launch.network = match val()?.as_str() {
+                            "none" => Network::None,
+                            "direct" => Network::Direct,
+                            "virtual" => Network::Virtual,
+                            "host" => Network::Host,
+                            "sandbox" => Network::Sandbox,
+                            _ => return Err("unknown network mode".into()),
+                        }
+                    }
+                    "--cpus" => {
+                        launch_opt = true;
+                        let n = val()?.parse()?;
+                        if n == 0 {
+                            return Err("expected --cpus > 0".into());
+                        }
+                        out.launch.cpus = Some(n)
+                    }
+                    "--pid-file" => out.pid_file = Some(val()?.into()),
+                    "--console-socket" => out.launch.console_socket = Some(val()?.into()),
+                    "-d" | "--detach" if matches!(out.command.as_str(), "run" | "exec") => {
+                        out.detach = flag()?
+                    }
+                    "-f" | "--force" if out.command == "delete" => out.force = flag()?,
+                    "-f" | "--format" if out.command == "list" => {
+                        out.json = match val()?.as_str() {
+                            "json" => true,
+                            "table" => false,
+                            _ => return Err("expected table or json".into()),
+                        }
+                    }
+                    "--all" | "-a" if out.command == "kill" => out.all = flag()?,
+                    "-t" | "--tty" if out.command == "exec" => out.tty = flag()?,
+                    "-e" | "--env" if out.command == "exec" => out.env.push(val()?),
+                    "-u" | "--user" if out.command == "exec" => out.user = Some(val()?),
+                    "--cwd" if out.command == "exec" => out.cwd = Some(val()?),
+                    "-p" | "--process" if out.command == "exec" => {
+                        exec_opt = true;
+                        out.process = Some(val()?.into())
+                    }
+                    "--rootless" if out.command.is_empty() => {
+                        if !matches!(val()?.as_str(), "true" | "auto") {
+                            return Err("expected --rootless auto|true".into());
+                        }
+                    }
+                    _ => return Err(format!("unknown or misplaced option {key}").into()),
+                }
+            } else if out.command.is_empty() {
+                out.command = arg;
+            } else if out.id.is_empty() {
+                out.id = arg;
+                if out.command == "exec" {
+                    if inputs.peek().is_some_and(|s| s == "--") {
+                        inputs.next();
+                    }
+                    out.args.extend(inputs);
+                    break;
+                }
+            } else {
+                out.args.push(arg);
+            }
+        }
+        let cmd = out.command.as_str();
+        if matches!(cmd, "help" | "version") {
+            return Ok(out);
+        }
+        if !matches!(
+            cmd,
+            "spec"
+                | "run"
+                | "create"
+                | "start"
+                | "state"
+                | "list"
+                | "kill"
+                | "delete"
+                | "pause"
+                | "resume"
+                | "wait"
+                | "exec"
+        ) {
+            return Err(format!("unknown or missing command {cmd:?}. See --help").into());
+        }
+        if matches!(cmd, "spec" | "list") {
+            if !out.id.is_empty() {
+                return Err(format!("{cmd} takes no ID").into());
+            }
+        } else {
+            validate_id(&out.id)?;
+        }
+        if !matches!(cmd, "create" | "run") && (launch_opt || bundle_opt && cmd != "spec") {
+            return Err(format!("launch options not valid for {cmd}").into());
+        }
+        if !matches!(cmd, "create" | "run" | "exec")
+            && (out.pid_file.is_some() || out.launch.console_socket.is_some())
+        {
+            return Err(format!("unexpected process options for {cmd}").into());
+        }
+        if cmd == "exec"
+            && (out.args.is_empty() != exec_opt
+                || exec_opt
+                    && (out.tty || out.user.is_some() || out.cwd.is_some() || !out.env.is_empty()))
+        {
+            return Err("exec requires a command or a standalone --process FILE".into());
+        }
+        if cmd != "exec" && out.args.len() > usize::from(cmd == "kill") {
+            return Err(format!("extra arguments to {cmd}").into());
+        }
+        Ok(out)
+    }
+
+    pub fn write_spec(&self) -> Result {
+        let body = serde_json::json!({
+            "ociVersion":OCI_VERSION,
+            "root":{"path":"rootfs","readonly":false},
+            "process":{"terminal":false,"user":{"uid":0,"gid":0},
+                       "args":["/bin/sh"],"env":["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","HOME=/root"],
+                       "cwd":"/","noNewPrivileges":true,"capabilities":{}},
+            "hostname":"trames",
+            "mounts":[
+                {"destination":"/proc","source":"proc","type":"proc","options":["nosuid","noexec","nodev"]},
+                {"destination":"/dev","source":"tmpfs","type":"tmpfs","options":["nosuid","mode=755"]},
+                {"destination":"/dev/pts","source":"devpts","type":"devpts","options":["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620"]},
+                {"destination":"/dev/shm","source":"shm","type":"tmpfs","options":["nosuid","noexec","nodev","mode=1777"]},
+                {"destination":"/sys","source":"sysfs","type":"sysfs","options":["nosuid","noexec","nodev","ro"]}
+            ],
+            "linux":{"namespaces":(["pid","network","ipc","uts","mount","cgroup"]).map(|s|serde_json::json!({"type":s}))}
+        });
+        let bytes = serde_json::to_vec_pretty(&body)?;
+        Spec::parse(&bytes)?;
+        let mut f = fs::File::create_new(self.bundle.join("config.json"))?;
+        f.write_all(&bytes)?;
+        f.write_all(b"\n")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(args: &[&str]) -> Result<Cli> {
+        Cli::parse(
+            args.iter().map(|s| s.to_string()).collect(),
+            &mut Log::default(),
+        )
+    }
+    #[test]
+    fn literal_exec_args() {
+        let c = parse(&[
+            "--root=/run/test",
+            "exec",
+            "-e",
+            "X=a=b",
+            "job",
+            "/bin/sh",
+            "-c",
+            "echo $X",
+            "",
+            "--debug",
+        ])
+        .unwrap();
+        assert_eq!(c.env, ["X=a=b"]);
+        assert_eq!(c.args, ["/bin/sh", "-c", "echo $X", "", "--debug"]);
+    }
+    #[test]
+    fn default_and_rejected_flags() {
+        let c = parse(&["run", "--bundle", "b", "job"]).unwrap();
+        assert_eq!(c.launch.backend, Backend::Hosted);
+        assert_eq!(c.launch.network, Network::None);
+        for a in [
+            &["start", "--cpus=4", "job"],
+            &["run", "--pid-file", ""],
+            &["run", "--bad", "job"],
+            &["exec", "-t", "job"],
+        ] {
+            assert!(parse(a).is_err(), "{a:?}");
+        }
+    }
+}

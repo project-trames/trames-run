@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the installed OCI CLI on a native Linux KVM host, without Docker."""
+import argparse
+import array
+import concurrent.futures
+import copy
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import unittest
+
+
+class Bundle(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory(prefix='trames-oci-')
+        cls.base = Path(cls.temp.name)
+        cls.bundle = cls.base / 'alpine'
+        cls.rootfs = cls.bundle / 'rootfs'
+        cls.state = cls.base / 'private-state-with-a-long-path'
+        shutil.copytree(options.rootfs, cls.rootfs, symlinks=True)
+        cls.cli = [str(options.binary.resolve()), '--root', str(cls.state)]
+        subprocess.run([*cls.cli, 'spec', '-b', cls.bundle], check=True)
+        cls.config = cls.bundle / 'config.json'
+        cls.template = json.loads(cls.config.read_bytes())
+        cls.template['annotations'] = {'test.owner': 'bundle.py'}
+        cls.template['process']['args'] = ['/bin/sh', '-ec', 'exit 37']
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def setUp(self):
+        self.name = '1' * 64
+        self.spec = copy.deepcopy(self.template)
+        self.pidfile = self.base / 'pid'
+        self.log = self.base / 'output'
+        self.opts = ['--backend', options.backend, '--cpus', str(options.cpus), '-b', self.bundle]
+        self.save()
+
+    def tearDown(self):
+        if (self.state / self.name).exists():
+            self.call('delete', '-f', self.name)
+
+    def save(self, script=None):
+        if script is not None:
+            self.spec['process']['args'] = ['/bin/sh', '-ec', script]
+        self.config.write_text(json.dumps(self.spec))
+
+    def call(self, *args, code=0, data=b'', output=None):
+        result = subprocess.run([*self.cli, *args], input=data, stdout=output or subprocess.PIPE,
+                                stderr=output or subprocess.PIPE, timeout=15)
+        if code is None:
+            self.assertNotEqual(result.returncode, 0, args)
+        else:
+            self.assertEqual(result.returncode, code,
+                             (args, result.stdout, result.stderr, self.log.read_bytes() if self.log.exists() else None))
+        return result
+
+    def create(self, *args, code=0):
+        with self.log.open('wb') as output:
+            return self.call('create', *self.opts, '--pid-file', self.pidfile,
+                             *args, self.name, code=code, output=output)
+
+    def state_is(self, status):
+        info = json.loads(self.call('state', self.name).stdout)
+        self.assertEqual(info['id'], self.name)
+        self.assertEqual(info['bundle'], str(self.bundle))
+        self.assertEqual(info['annotations'], self.template['annotations'])
+        self.assertEqual(info['status'], status)
+        if status in ('running', 'created'):
+            self.assertEqual(info['pid'], int(self.pidfile.read_text()))
+        if status == 'stopped':
+            self.assertNotIn('pid', info)
+        return info
+
+    def test_snapshot_and_last_status(self):
+        self.save('echo "started $$"; exit 37')
+        self.create()
+        self.state_is('created')
+        self.assertEqual(self.log.read_bytes(), b'')
+        self.call('delete', self.name, code=None)
+        self.call('kill', self.name, '0')
+        self.config.write_text('invalid')
+        self.call('start', self.name)
+        self.assertEqual(self.call('wait', self.name).stdout, b'37\n')
+        self.state_is('stopped')
+        self.assertEqual(self.log.read_bytes(), b'started 1\n')
+        self.call('start', self.name, code=None)
+        self.call('kill', self.name, 'KILL', code=None)
+        self.call('delete', self.name)
+        self.assertEqual(json.loads(self.call('list', '-f', 'json').stdout), [])
+
+    def test_real_process_and_binary_streams(self):
+        self.spec['process']['env'] = ['PATH=/bin:/usr/bin', 'LANG=C', 'X=a b=c']
+        self.spec['process']['cwd'] = '/tmp'
+        self.spec['process']['args'] = ['sh','-ec',
+            'test "$X" = "a b=c"; test "$1" = ""; test "$2" = "c d"; '
+            'test "$$" = 1; test "$PWD" = /tmp; cat; echo independent >&2; exit 19',
+            'literal', '', 'c d']
+        self.save()
+        payload = bytes(range(256)) * 1024
+        r = self.call('run', *self.opts, self.name, data=payload, code=19)
+        self.assertEqual((r.stdout, r.stderr), (payload, b'independent\n'))
+        self.assertFalse((self.state / self.name).exists())
+        self.spec['process'].update(args=['/usr/bin/env'], env=[])
+        self.save()
+        self.assertEqual(self.call('run', *self.opts, self.name).stdout, b'')
+
+    def test_path_script(self):
+        program = self.rootfs / 'usr/bin/script-test'
+        program.write_text('#!/bin/sh\necho "script: $1"\n')
+        program.chmod(0o755)
+        self.spec['process']['args'] = ['script-test', 'a b']
+        self.save()
+        self.assertEqual(self.call('run', *self.opts, self.name).stdout, b'script: a b\n')
+
+    def test_control_while_blocked(self):
+        self.save('trap "exit 42" TERM; touch /tmp/ready; while :; do sleep 0.1; done')
+        self.create()
+        self.call('start', self.name)
+        self.state_is('running')
+        self.call('start', self.name, code=None)
+        data = bytes(range(256)) * 512
+        r = self.call('exec', '--cwd=/tmp', '-e', 'X=a b', self.name, '/bin/sh', '-ec',
+                      'test "$X" = "a b"; test "$PWD" = /tmp; cat; echo done >&2; exit 17',
+                      data=data, code=17)
+        self.assertEqual((r.stdout, r.stderr), (data, b'done\n'))
+        self.assertTrue((self.rootfs / 'tmp/ready').exists())
+        self.call('pause', self.name)
+        self.state_is('paused')
+        self.call('pause', self.name, code=None)
+        self.call('exec', self.name, 'true', code=None)
+        self.call('resume', self.name)
+        self.call('kill', self.name, 'SIGTERM')
+        self.assertEqual(self.call('wait', self.name).stdout, b'42\n')
+        self.state_is('stopped')
+
+    def test_foreground_signals(self):
+        self.save('trap "exit 43" TERM; echo ready; while :; do sleep 0.1; done')
+        with subprocess.Popen([*self.cli, 'run', *self.opts, self.name],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                self.assertTrue(select.select([p.stdout], [], [], 5)[0])
+                self.assertEqual(p.stdout.readline(), b'ready\n')
+                p.send_signal(signal.SIGTERM)
+                self.assertEqual(p.wait(timeout=5), 43)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+    def test_invalid_and_missing_process(self):
+        self.call('create', *self.opts, '../invalid', code=None)
+        self.spec['linux']['namespaces'].append({'type':'pid'})
+        self.save()
+        self.create(code=None)
+        self.assertFalse((self.state / self.name).exists())
+        self.spec = copy.deepcopy(self.template)
+        self.spec.pop('process')
+        self.save()
+        self.create()
+        self.call('start', self.name, code=None)
+        self.call('wait', self.name)
+        self.state_is('stopped')
+        self.call('delete', self.name)
+        self.spec = copy.deepcopy(self.template)
+        self.spec['process']['args'] = ['/does/not/exist']
+        self.save()
+        self.call('run', *self.opts, self.name, code=None)
+        self.assertFalse((self.state / self.name).exists())
+
+    def test_duplicate_create_and_crash(self):
+        def once(_):
+            return subprocess.run([*self.cli, 'create', *self.opts, '--pid-file', self.pidfile, self.name],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=10).returncode
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            codes = list(pool.map(once, range(6)))
+        self.assertEqual(codes.count(0), 1, codes)
+        pid = self.state_is('created')['pid']
+        with open('/proc/%d/status' % pid, encoding='utf-8') as f:
+            status = f.read()
+            self.assertIn('NoNewPrivs:\t1', status)
+            self.assertIn(f'Uid:\t{os.getuid()}\t', status)
+        fd = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            self.assertTrue(select.select([fd], [], [], 5)[0])
+        finally:
+            os.close(fd)
+        self.state_is('stopped')
+        self.call('delete', self.name)
+        self.create()
+        self.call('delete', '--force', self.name)
+        self.call('delete', '--force', self.name)
+
+    def test_guest_credentials(self):
+        self.spec['process']['user'] = {'uid':3211, 'gid':1123, 'additionalGids':[2,11], 'umask':63}
+        self.save('id; umask; grep -E "^(CapEff|NoNewPrivs)" /proc/self/status')
+        r = self.call('run', *self.opts, self.name)
+        for expected in (b'uid=3211', b'gid=1123', b'groups=2', b'11(', b'0077',
+                         b'NoNewPrivs:\t1', b'CapEff:\t0000000000000000'):
+            self.assertIn(expected, r.stdout)
+
+    def test_guest_limits(self):
+        self.spec['linux']['resources'] = {
+            'pids': {'limit':2}, 'memory': {'limit':67108864},
+            'cpu': {'quota':50000,'period':100000}}
+        self.save('cat /proc/self/cgroup; grep MemTotal /proc/meminfo; sleep 2 & echo child; /bin/true; echo unexpected')
+        r = self.call('run', *self.opts, self.name, code=None)
+        self.assertIn(b'65536 kB', r.stdout)
+        self.assertIn(b'child', r.stdout)
+        self.assertNotIn(b'unexpected', r.stdout)
+        self.assertIn(b'fork', r.stderr)
+
+    def test_readonly_and_volatile_mounts(self):
+        grant = self.base / 'grant'
+        grant.mkdir()
+        (grant / 'data').write_text('bound')
+        self.spec['root']['readonly'] = True
+        self.spec['mounts'].append({'type':'bind','source':str(grant),'destination':'/mnt',
+                                     'options':['rbind','ro','nosuid','nodev','noexec']})
+        self.spec['linux']['maskedPaths'] = ['/etc/alpine-release']
+        self.save('cat /mnt/data; test -z "$(cat /etc/alpine-release)"; touch /dev/shm/ok; '
+                  'if touch /mnt/bad || touch /tmp/bad; then exit 9; fi')
+        r = self.call('run', *self.opts, self.name)
+        self.assertEqual(r.stdout, b'bound')
+        self.assertEqual(r.stderr.count(b'Read-only file system'), 2)
+        self.assertFalse((grant / 'bad').exists())
+        self.assertFalse((self.rootfs / 'dev/shm/ok').exists())
+
+    def test_console_socket(self):
+        self.spec['process'].update(terminal=True,consoleSize={'height':31,'width':91})
+        self.save('test -t 0; test -t 1; stty size; read name; echo "hello $name"; stty size')
+        path = str(self.base / 'console.sock')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.settimeout(5)
+            listener.bind(path)
+            listener.listen()
+            self.create('--console-socket',path)
+            peer, _ = listener.accept()
+            with peer:
+                _, ancillary, _, _ = peer.recvmsg(64, socket.CMSG_SPACE(4))
+                fds = array.array('i')
+                self.assertEqual(ancillary[0][:2], (socket.SOL_SOCKET,socket.SCM_RIGHTS))
+                fds.frombytes(ancillary[0][2])
+                self.assertEqual(len(fds),1)
+                master = fds[0]
+        try:
+            self.call('start',self.name)
+            self.assertTrue(select.select([master],[],[],5)[0])
+            self.assertIn(b'31 91',os.read(master,4096))
+            fcntl.ioctl(master,termios.TIOCSWINSZ,struct.pack('HHHH',42,103,0,0))
+            os.write(master,b'world\n')
+            self.assertEqual(self.call('wait',self.name).stdout,b'0\n')
+            data = os.read(master,4096)
+            self.assertIn(b'hello world',data)
+            self.assertIn(b'42 103',data)
+        finally:
+            os.close(master)
+
+
+if __name__ == '__main__':
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument('--binary', type=Path, required=True)
+    args.add_argument('--rootfs', type=Path, required=True, help='unpacked native Alpine minirootfs')
+    args.add_argument('--cpus', type=int, default=2)
+    args.add_argument('--backend', choices=['hosted','guest'], default='hosted')
+    options, remaining = args.parse_known_args()
+    unittest.main(argv=[sys.argv[0], *remaining], verbosity=2)

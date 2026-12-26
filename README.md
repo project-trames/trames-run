@@ -5,64 +5,76 @@
 <h1 align="center">trames-run</h1>
 
 <p align="center">
-  <strong>An OCI container runtime powered by KVM and the pure-Rust Trames userspace Linux kernel.</strong>
+  An OCI bundle runtime for Linux, powered by KVM and the Trames Rust kernel.
 </p>
 
-<p align="center">
-  Drop-in <a href="https://github.com/opencontainers/runtime-spec">OCI Runtime Spec v1.2</a> alternative to gVisor <code>runsc</code> and <code>runc</code> for Docker, Podman, containerd, and Kubernetes.<br>
-  Hardware-isolated <code>amd64</code> &amp; <code>aarch64</code> execution with zero guest kernel, zero GC overhead, <code>openat2</code> direct hostfs isolation, userspace networking, and shared Vulkan/GPU passthrough.
-</p>
+**Experimental.** The default Hosted backend runs a matching Linux userland on
+`amd64` or `aarch64`. The caller supplies a trusted, unpacked OCI bundle and
+access to `/dev/kvm`. There is no privileged daemon or host namespace setup
+in the basic path. Image distribution, layer assembly and builds belong to the
+container engine.
 
-<p align="center">
-  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/status-architecture%20ready-f0ad43?style=flat-square" alt="Architecture Ready"></a>
-  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/OCI-Runtime%20Spec%20v1.2-30303d?style=flat-square" alt="OCI Runtime Spec v1.2"></a>
-  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/execution-KVM-7c5269?style=flat-square" alt="KVM execution"></a>
-  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/host-Linux%20amd64%20%7C%20aarch64-30303d?style=flat-square&amp;logo=linux&amp;logoColor=white" alt="Linux amd64 or aarch64 host"></a>
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-nightly-b65437?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust nightly"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-7c5269?style=flat-square" alt="GPL-3.0-or-later"></a>
-</p>
+## Build on Linux
 
----
-
-## Overview
-
-`trames-run` implements the OCI container runtime interface directly—without reimplementing image pulling, layer storage, or higher-level Docker/Podman/Kubernetes orchestration:
-
-* **Pure-Rust Userspace Kernel + KVM Isolation**: Unmodified Linux container images execute on matching `amd64` or `aarch64` KVM vCPUs while syscalls, VFS, signals, futexes, cgroups, and networking are serviced by `trames-runtime` with no guest Linux kernel and no Go garbage collector.
-* **Fast & Contained Filesystem Access**: Default pre-opened `O_PATH` directory anchors with kernel-enforced `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` avoid cross-process Gofer RPC overhead while preventing traversal and symlink escapes (with an optional standalone Gofer mode planned for multi-tenant high-isolation deployments).
-* **Drop-in Docker / CNI Networking**: Default `--network=sandbox` attaches to the container `netns` via `AF_PACKET` and runs the entire TCP/UDP/ICMP stack in userspace (`smoltcp`), keeping full compatibility with Docker `-p` port publishing, custom bridges, and Kubernetes CNI while isolating the host kernel network stack. `--network=host` and `--network=none` are also supported.
-* **Shared GPU Compute & Graphics**: Opt-in shared Vulkan / CUDA passthrough lets isolated containers share host GPUs without exclusive VFIO passthrough.
-* **Defense in Depth**: Sandbox processes drop all capabilities, enable `PR_SET_NO_NEW_PRIVS`, `pivot_root` into an empty read-only root, and apply a strict host `seccomp-bpf` allowlist before starting guest PID 1.
-
----
-
-## Target Usage
+Use the pinned nightly, a native C toolchain, Python 3 and a 4 KiB page host.
+The shared Runtime verifies its matching guest CLI artifact at build time.
 
 ```sh
-# Docker (/etc/docker/daemon.json registers "trames-run")
-docker run --rm --runtime=trames-run alpine uname -a
-docker run --rm --runtime=trames-run -p 8080:80 nginx:alpine
-
-# Podman
-podman run --rm --runtime /usr/local/bin/trames-run alpine uname -a
+git submodule update --init runtime
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=aarch64 ;;
+  *) exit 1 ;;
+esac
+python3 runtime/scripts/build-guest-cli.py --arch "$arch"
+cargo build --locked --release
 ```
 
----
+## Run an unpacked bundle
 
-## Documentation
+Place a matching Alpine minirootfs in `bundle/rootfs/`. The generated config
+runs `/bin/sh` with a private guest network. Change `process.args` in
+`bundle/config.json` to select another program.
 
-* [Architecture & Implementation Roadmap](docs/architecture.md) — Complete design covering OCI lifecycle, `config.json` mapping, `openat2` / Gofer filesystem models, `AF_PACKET` + `smoltcp` CNI networking, host jail hardening, `containerd-shim-trames-v1`, and phased acceptance gates.
-* [Engineering Principles](AGENTS.md) — Shared Project Trames concurrency, memory, and development rules.
-* [AI Agent Consent (ARCP)](AGENT-CONSENT.md) — Maintainers' preferences regarding AI agent participation.
+```sh
+bin="$PWD/target/release/trames-run"
+"$bin" spec --bundle bundle
+printf 'id; uname -m; echo $$\n' | "$bin" run --bundle bundle alpine
+```
 
----
+For split lifecycle commands, keep the original standard streams attached
+to the workload. Redirect them at creation when running a background job.
+Use a program that stays alive for `exec` and `kill`.
 
-## License
+```sh
+"$bin" create --bundle bundle --pid-file alpine.pid alpine < /dev/null >alpine.out 2>alpine.err
+"$bin" state alpine
+"$bin" start alpine
+"$bin" exec alpine /bin/uname -a
+"$bin" kill alpine TERM
+"$bin" wait alpine
+"$bin" delete alpine
+```
 
-`trames-run` is licensed under the **GNU General Public License v3.0 or later** ([GPL-3.0-or-later](LICENSE)).
+The container process runs as guest PID 1. The PID in OCI state is its
+host sandbox. State defaults to `$XDG_RUNTIME_DIR/trames-run` for ordinary
+users, with a private per-UID fallback. Supply the same `--root` to every
+invocation to choose another directory. The CLI returns the guest exit code
+for foreground `run` and `exec`. `wait` prints it.
 
----
+## Validation and scope
 
-<p align="center">
-  Part of <a href="https://github.com/project-trames">Project Trames</a> · A portable userspace Linux runtime with pluggable execution engines.
-</p>
+```sh
+cargo test --workspace --locked
+python3 tests/bundle.py --binary target/release/trames-run --rootfs bundle/rootfs
+```
+
+See [architecture and limits](docs/architecture.md) and the
+[hardware results](docs/validation/hosted-oci-20261226.md). The OCI v1.2 target
+is a work in progress. Use trusted bundles and workloads only. In particular,
+the current file grants and host process restrictions have not been qualified
+for running untrusted workloads. Avoid granting host secrets or the runtime
+state directory to a container.
+
+[Engineering principles](AGENTS.md) · [Agent consent](AGENT-CONSENT.md) ·
+[GPL-3.0-or-later](LICENSE) · [Shared dependency notices](runtime/THIRD_PARTY_NOTICES.txt)

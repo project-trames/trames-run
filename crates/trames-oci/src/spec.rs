@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{Result, OCI_VERSION};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Annotations = BTreeMap<String, String>;
+
+// Unhandled properties must never silently remove an isolation requirement.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Spec {
+    pub oci_version: String,
+    pub root: Root,
+    #[serde(default)]
+    pub process: Option<Process>,
+    #[serde(default)]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub domainname: Option<String>,
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+    #[serde(default)]
+    pub linux: Linux,
+    #[serde(default)]
+    pub annotations: Annotations,
+    #[serde(default)]
+    pub hooks: Hooks,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Root {
+    pub path: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Hooks {
+    #[serde(default)]
+    pub prestart: Vec<Hook>,
+    #[serde(default)]
+    pub create_runtime: Vec<Hook>,
+    #[serde(default)]
+    pub create_container: Vec<Hook>,
+    #[serde(default)]
+    pub start_container: Vec<Hook>,
+    #[serde(default)]
+    pub poststart: Vec<Hook>,
+    #[serde(default)]
+    pub poststop: Vec<Hook>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hook {
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub env: Option<Vec<String>>,
+    pub timeout: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mount {
+    pub destination: String,
+    pub source: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Process {
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub user: User,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub terminal: bool,
+    pub console_size: Option<ConsoleSize>,
+    pub capabilities: Option<Capabilities>,
+    #[serde(default)]
+    pub no_new_privileges: bool,
+    #[serde(default)]
+    pub rlimits: Vec<Rlimit>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleSize {
+    pub height: u16,
+    pub width: u16,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct User {
+    pub uid: u32,
+    pub gid: u32,
+    #[serde(default)]
+    pub additional_gids: Vec<u32>,
+    pub umask: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Capabilities {
+    pub bounding: Vec<String>,
+    pub effective: Vec<String>,
+    pub permitted: Vec<String>,
+    pub inheritable: Vec<String>,
+    pub ambient: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rlimit {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub hard: u64,
+    pub soft: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Linux {
+    pub namespaces: Vec<Namespace>,
+    pub resources: Resources,
+    pub masked_paths: Vec<String>,
+    pub readonly_paths: Vec<String>,
+    pub cgroups_path: Option<String>,
+    pub rootfs_propagation: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Namespace {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Resources {
+    pub memory: Memory,
+    pub cpu: Cpu,
+    pub pids: Option<Pids>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Memory {
+    pub limit: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cpu {
+    pub quota: Option<i64>,
+    pub period: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pids {
+    pub limit: i64,
+}
+
+fn valid_env(entries: &[String]) -> bool {
+    entries.iter().all(|entry| {
+        !entry.contains('\0')
+            && entry
+                .split_once('=')
+                .is_some_and(|(key, _)| !key.is_empty())
+    })
+}
+
+pub fn absolute(path: &str) -> bool {
+    path.starts_with('/') && !path.contains('\0')
+}
+
+impl Process {
+    pub fn validate(&self) -> Result<()> {
+        if self.args.first().is_none_or(String::is_empty)
+            || self.args.iter().any(|s| s.contains('\0'))
+        {
+            return Err("process.args must name an executable and contain no NULs".into());
+        }
+        if !absolute(&self.cwd) {
+            return Err("process.cwd must be absolute".into());
+        }
+        if !valid_env(&self.env) {
+            return Err("invalid process.env (expected NAME=VALUE)".into());
+        }
+        if self.user.uid == u32::MAX
+            || self.user.gid == u32::MAX
+            || self.user.additional_gids.contains(&u32::MAX)
+            || self.user.umask.is_some_and(|m| m > 0o777)
+        {
+            return Err("invalid process.user".into());
+        }
+        let mut limits = BTreeSet::new();
+        for r in &self.rlimits {
+            if !limits.insert(&r.kind) || r.soft > r.hard || !r.kind.starts_with("RLIMIT_") {
+                return Err(format!("invalid or duplicate process.rlimits {}", r.kind));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Spec {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let spec: Self = serde_json::from_slice(bytes).map_err(|e| format!("config.json: {e}"))?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let version: Vec<_> = self.oci_version.split('.').collect();
+        if !matches!(version.as_slice(), ["1", "0" | "1" | "2", n] if n.parse::<u32>().is_ok_and(|v| v.to_string() == *n))
+        {
+            return Err(format!(
+                "unsupported ociVersion {} (supported through {OCI_VERSION})",
+                self.oci_version
+            ));
+        }
+        if self.root.path.is_empty() || self.root.path.contains('\0') {
+            return Err("invalid root.path".into());
+        }
+        if let Some(p) = &self.process {
+            p.validate()?;
+        }
+        for name in [&self.hostname, &self.domainname].into_iter().flatten() {
+            if name.len() > 64 || name.contains('\0') {
+                return Err("invalid UTS name".into());
+            }
+        }
+        for m in &self.mounts {
+            if !absolute(&m.destination)
+                || m.destination.split('/').any(|s| s == "..")
+                || m.source.as_ref().is_some_and(|s| s.contains('\0'))
+                || m.options.iter().any(|s| s.contains('\0'))
+            {
+                return Err(format!("invalid mount at {:?}", m.destination));
+            }
+        }
+        for path in self
+            .linux
+            .masked_paths
+            .iter()
+            .chain(&self.linux.readonly_paths)
+        {
+            if !absolute(path) || path.split('/').any(|s| s == "..") {
+                return Err(format!("invalid protected path {path:?}"));
+            }
+        }
+        let mut namespaces = BTreeSet::new();
+        for ns in &self.linux.namespaces {
+            if !namespaces.insert(&ns.kind)
+                || !matches!(
+                    ns.kind.as_str(),
+                    "pid" | "network" | "mount" | "ipc" | "uts" | "user" | "cgroup" | "time"
+                )
+                || ns
+                    .path
+                    .as_ref()
+                    .is_some_and(|s| !s.is_empty() && !absolute(s))
+            {
+                return Err(format!("invalid or duplicate namespace {}", ns.kind));
+            }
+        }
+        let r = &self.linux.resources;
+        if r.memory.limit.is_some_and(|v| v < -1 || v == 0)
+            || r.pids.as_ref().is_some_and(|p| p.limit < -1)
+            || r.cpu.quota.is_some_and(|v| v < -1 || v == 0)
+            || r.cpu
+                .period
+                .is_some_and(|p| !(1_000..=1_000_000).contains(&p))
+        {
+            return Err("invalid linux.resources limit".into());
+        }
+        let h = &self.hooks;
+        for hook in [
+            &h.prestart,
+            &h.create_runtime,
+            &h.create_container,
+            &h.start_container,
+            &h.poststart,
+            &h.poststop,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !absolute(&hook.path)
+                || hook.args.iter().any(|s| s.contains('\0'))
+                || hook.env.as_ref().is_some_and(|env| !valid_env(env))
+                || hook.timeout == Some(0)
+            {
+                return Err(format!("invalid hook {:?}", hook.path));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn bundle() -> serde_json::Value {
+        json!({"ociVersion":"1.2.0","root":{"path":"rootfs"},"process":{
+            "args":["sh","-c","echo $1","","a b"],"cwd":"/","env":[],
+            "user":{"uid":123,"gid":456,"additionalGids":[7,9]}}})
+    }
+    #[test]
+    fn literal_process_and_optional_process() {
+        let mut b = bundle();
+        let p = Spec::parse(b.to_string().as_bytes())
+            .unwrap()
+            .process
+            .unwrap();
+        assert_eq!(p.args[3..], ["", "a b"]);
+        assert!(p.env.is_empty());
+        assert_eq!(p.user.additional_gids, [7, 9]);
+        b.as_object_mut().unwrap().remove("process");
+        assert!(Spec::parse(b.to_string().as_bytes())
+            .unwrap()
+            .process
+            .is_none());
+    }
+    #[test]
+    fn invalid_inputs_fail_closed() {
+        for (key, val) in [
+            ("args", json!([])),
+            ("args", json!(["a\0b"])),
+            ("cwd", json!("relative")),
+            ("env", json!([" bad"])),
+            ("user", json!({"uid":0})),
+            ("apparmorProfile", json!("extra")),
+        ] {
+            let mut v = bundle();
+            v["process"][key] = val;
+            assert!(Spec::parse(v.to_string().as_bytes()).is_err(), "{v}");
+        }
+        for bad in ["1.2", "2.0.0", "1.2.00", "1.02.0", "1.2.0x"] {
+            let mut v = bundle();
+            v["ociVersion"] = bad.into();
+            assert!(Spec::parse(v.to_string().as_bytes()).is_err());
+        }
+        for linux in [
+            json!({"namespaces":[{"type":"pid"},{"type":"pid"}]}),
+            json!({"namespaces":[{"type":"network","path":"relative"}]}),
+            json!({"resources":{"memory":{"limit":-2}}}),
+            json!({"readonlyPaths":["../x"]}),
+        ] {
+            let mut v = bundle();
+            v["linux"] = linux;
+            assert!(Spec::parse(v.to_string().as_bytes()).is_err(), "{v}");
+        }
+    }
+}
