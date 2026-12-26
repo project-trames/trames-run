@@ -238,6 +238,35 @@ class Bundle(unittest.TestCase):
         self.assertNotIn(b'unexpected', r.stdout)
         self.assertIn(b'fork', r.stderr)
 
+    def test_initial_filter_sysctls_and_private_cgroup(self):
+        self.spec['process']['oomScoreAdj'] = 234
+        self.spec['process']['rlimits'] = [{'type':'RLIMIT_NPROC', 'soft':4194304, 'hard':4194304}]
+        self.spec['linux'].update(
+            sysctl={'net.ipv4.ip_unprivileged_port_start':'0', 'net.ipv4.ping_group_range':'0 2147483647'},
+            cgroupsPath='/engines/test/leaf',
+            resources={'pids': {'limit':32}, 'cpu':{'shares':1024, 'quota':50000, 'period':100000}},
+            seccomp={
+                'defaultAction':'SCMP_ACT_ALLOW', 'syscalls':[
+                    {'names':[name], 'action':'SCMP_ACT_ERRNO', 'errnoRet':1,
+                     'args':[{'index':index, 'op':'SCMP_CMP_MASKED_EQ', 'value':64, 'valueTwo':64}]}
+                    for name,index in [('open',1), ('openat',2)]]})
+        self.spec['mounts'].append({'source':'cgroup','type':'cgroup','destination':'/sys/fs/cgroup',
+                                     'options':['nosuid','noexec','nodev','ro']})
+        self.save('cat /proc/self/oom_score_adj /proc/self/cgroup /proc/sys/net/ipv4/ip_unprivileged_port_start; '
+                  'cat /sys/fs/cgroup/pids.max; grep Seccomp /proc/self/status; '
+                  'if echo blocked >/tmp/create-blocked; then exit 22; fi; '
+                  '/bin/sh -c "if echo blocked >/tmp/child-blocked; then exit 23; fi"; '
+                  'cat /etc/alpine-release')
+        r = self.call('run', *self.opts, self.name)
+        self.assertEqual(r.stdout.splitlines()[:4], [b'234', b'0::/', b'0', b'32'])
+        self.assertIn(b'Seccomp:\t2', r.stdout)
+        self.assertEqual(r.stderr.count(b'Operation not permitted'), 2)
+        for target in ('create-blocked', 'child-blocked'):
+            self.assertFalse((self.rootfs / 'tmp' / target).exists())
+        self.spec['linux']['seccomp']['syscalls'][0]['names'] = ['unknown_syscall_name']
+        self.save()
+        self.create(code=None)
+
     def test_rlimits_and_device_rules(self):
         self.spec['process']['rlimits'] = [{'type':'RLIMIT_NOFILE','soft':19,'hard':31}]
         self.spec['linux']['devices'] = [

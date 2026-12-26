@@ -64,6 +64,19 @@ users, with a private per-UID fallback. Supply the same `--root` to every
 invocation to choose another directory. The CLI returns the guest exit code
 for foreground `run` and `exec`. `wait` prints it.
 
+## Engine smoke tests
+
+For an isolated test engine with the runtime already registered, use a trusted
+local Alpine image and the engine's default seccomp profile. The test requires
+no external network or image pull. The current runtime rejects named AppArmor
+profiles. The examples opt out of AppArmor for these disposable test containers
+only. Keep production engine policies intact.
+
+```sh
+python3 tests/engine.py --engine docker --runtime trames --image trames-smoke:local --no-apparmor
+python3 tests/engine.py --engine podman --runtime trames-run --image localhost/trames-smoke:local --no-apparmor
+```
+
 ## Validation and scope
 
 ```sh

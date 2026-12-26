@@ -15,7 +15,41 @@ use trames_cli_common::{signals::Signals, terminal::window_size};
 use trames_host::exec::Server;
 use trames_linux::{GuestOutput, HostSpawn, HostState, HostWait, HostWake, OutputFd};
 use trames_oci::{Operation, Status};
-use trames_session::{MemoryLimits, Runtime, RuntimeOptions};
+use trames_session::{seccomp, MemoryLimits, ProcessPolicy, Runtime, RuntimeOptions};
+
+fn process_policy(spec: &trames_oci::Spec) -> Result<ProcessPolicy> {
+    let mut policy = ProcessPolicy::default();
+    if let Some(p) = &spec.process {
+        policy.oom_score_adj = p.oom_score_adj;
+        for r in &p.rlimits {
+            policy.limits.push((r.resource()?, (r.soft, r.hard)));
+        }
+    }
+    if let Some(profile) = &spec.linux.seccomp {
+        #[cfg(target_arch = "aarch64")]
+        let abi = trames_oci::seccomp::Abi::Aarch64;
+        #[cfg(target_arch = "x86_64")]
+        let abi = trames_oci::seccomp::Abi::Amd64;
+        if abi.audit() != seccomp::ARCH {
+            return Err("guest audit architecture mismatch".into());
+        }
+        let code = profile
+            .compile(abi)?
+            .into_iter()
+            .map(|i| seccomp::Instruction {
+                code: i.code,
+                yes: i.yes,
+                no: i.no,
+                value: i.value,
+            })
+            .collect();
+        let filter = Arc::new(seccomp::Filter::validate(code)?);
+        let published = seccomp::Published::new(Default::default());
+        published.install(&filter)?;
+        policy.seccomp = published.current().clone();
+    }
+    Ok(policy)
+}
 use trames_vfs::{ConsoleIo, ConsoleStream, NativeConsole, Vfs};
 
 pub struct Sandbox {
@@ -23,6 +57,7 @@ pub struct Sandbox {
     pub record: Record,
     init: Init,
     vfs: Option<Vfs>,
+    policy: ProcessPolicy,
     control: Control,
     start: Option<UnixStream>,
     exec: Option<Server>,
@@ -63,6 +98,7 @@ impl Sandbox {
         {
             return Err("requested CPUs exceed KVM capability".into());
         }
+        let policy = process_policy(&init.spec)?;
         let vfs = rootfs::prepare(&init)?;
         let control = Control::bind(&dir)?;
         if let Some(path) = &init.launch.console_socket {
@@ -77,6 +113,7 @@ impl Sandbox {
             dir,
             record,
             vfs: Some(vfs),
+            policy,
             control,
             exec: None,
             console,
@@ -181,10 +218,7 @@ impl Sandbox {
             &self.dir.entry("control.sock"),
             p.env.clone(),
         )?);
-        let mut policy = trames_session::ProcessPolicy::default();
-        for r in &p.rlimits {
-            policy.limits.push((r.resource()?, (r.soft, r.hard)));
-        }
+        let policy = std::mem::take(&mut self.policy);
         match runtime.run_with_policy(self, u64::MAX, policy) {
             Ok(exit) => Ok(exit.code),
             Err(trames_session::RuntimeError::Cancelled) if self.cancel => Ok(137),

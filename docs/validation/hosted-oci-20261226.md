@@ -33,3 +33,13 @@ python3 tests/bundle.py --binary target/debug/trames-run --rootfs /path/to/alpin
 aarch64 使用 runc 1.3.4 的 `runc spec` 生成原始配置，在现成 Alpine 根目录上运行 `trames-run run --cpus 2 orig`。交互 shell 报 PID 1，`ulimit -Sn` 和 `ulimit -Hn` 都返回 1024，`exit 37` 回传 37。未修改生成的 config.json。另连续执行不存在的入口 75 次，同一 ID 均可立即重用。
 
 此前的一次失败启动中，CLI 在沙盒原子替换停止状态前收到错误并回收进程，目录内遗留临时文件。现在错误回复在落盘之后，强制清理也可处理状态尚未发布的目录。
+
+## 第三轮 · 进程策略和引擎
+
+共享 Runtime `349d486bf82cded9b07fb00bd5e509765aea2f56`。相同四组 Hosted 验收各 15/15，覆盖按参数区分的 Guest seccomp 限制、子进程继承、系统参数、OOM 调整、私有 cgroup 路径和高于全局任务容量的用户额度。20 项进程资源测试在 Apple 通过。顶层 9 项单元测试覆盖两套 ABI、未知调用拒绝和 64 位参数比较。
+
+另在 aarch64 Lima 内开启一次性的私有 mount、PID、UTS、IPC、cgroup 和网络命名空间。/run 使用独立 tmpfs，宿主 cgroup 挂载在测试命名空间中只读。使用 Ubuntu 解包到临时目录的 Docker 29.1.3、containerd 2.2.1 及 Podman 4.9.3、conmon，存储驱动 vfs，导入本地 Alpine。没有安装系统服务。两种引擎均由测试机的 sudo 启动，单独的 bundle 测试继续以普通用户执行。
+
+- Docker 通过 containerd 的 runc v2 shim 调用 trames-run，Podman 通过 conmon，使用 cgroupfs 和 `--cgroups=no-conmon`。
+- `tests/engine.py` 两端通过。前台 `run --rm` 验证 Guest PID 1、/etc/hostname、Seccomp 2 和退出 37。后台容器输出就绪日志，经引擎 TERM 后 wait 返回 42，随后删除。
+- 两端使用 `--network=none`，保留引擎生成的 seccomp 配置。测试明确选择 `apparmor=unconfined`，初始的具名 AppArmor 配置按预期被拒绝。未证明具名策略、普通用户引擎、外部网络或不受信任负载的兼容性。

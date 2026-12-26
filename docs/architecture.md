@@ -37,11 +37,13 @@
 - 支持数字 UID、GID、附加组、umask、五组 capability 掩码、noNewPrivileges、hostname、domainname、cwd、argv、env 和终端初始尺寸。未给 capabilities 时默认空集。process.rlimits 按共用内核的 prlimit 策略整组校验，支持内核已有的可写资源。虚拟设备名单和访问规则在 VFS 内生效，Guest cgroup BPF 可以继续收紧权限。
 - 在 Guest cgroup v2 子树应用 pids.limit、CPU quota/period 和 memory.limit。总内存上限也传给 Runtime 的内存预算。未指定内存时沿用 host-managed 模式。CPU 槽从宿主可用并发度及额度确定，也可传 `--cpus`。
 - 缺省网络为 `none`，使用独立虚拟网络的回环模式。`virtual` 使用本地虚拟网络和出站授权，`direct` 使用原生出站模式，`host` 需要显式选择。协议实现由共享的 trames-net 决定。
-- 不支持的安全配置或外部命名空间引用必须报告错误。当前仅验证受信任工作负载。目录授权与宿主 no_new_privs 不能单独作为多租户安全边界。
+- linux.cgroupsPath 在每个沙盒内解析并逐级建立。启用 cgroup 命名空间时，进程看到自己的子树。sysctl、OOM 分值、CPU shares 和 cpuset 均交给共享内核。Guest 不提供额外的交换空间。
+- OCI seccomp 按实际执行架构编译成经典 BPF，经共用内核验证后装到初始进程，随 fork 继承。支持无条件规则、64 位比较与掩码，以及 ALLOW、ERRNO、TRAP 和 KILL 类动作。重叠规则优先采用约束最严的动作。ABI 编号表由 scripts/syscalls.py 从 linux-raw-sys 0.12.1 的 Linux UAPI 常量生成。宿主进程的安全策略独立管理。
+- 需要具名 AppArmor 或通知监听器的配置会被拒绝。不支持的安全配置或外部命名空间引用必须报告错误。当前仅验证受信任工作负载。目录授权与宿主 no_new_privs 不能单独作为多租户安全边界。
 
 ## 后续交付
 
 1. 完善容器资源限制、宿主授权、hooks、seccomp、故障恢复和引擎的 exec 约定。
 2. 将 Guest 驻留执行接入相同的生命周期并验证实际后端。按同机、同架构、相同负载比较固定驻留、首次执行、回收和内部交接开销。
-3. 使用实际 Docker、Podman 生成的配置验证引擎兼容性。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。端口发布、DNS、宿主限额与统计分别验收。
+3. 继续验证 Docker 和 Podman 的 exec、终端和资源统计。由上层或显式授权方准备外部网络端点，按需接入 AF_PACKET。端口发布、DNS、宿主限额与统计分别验收。
 4. 按授权接入 GPU。专用 containerd shim 与 Kubernetes 多容器 Pod 共享沙盒后续单独验证。保留各容器独立根目录、PID 语义和子组额度。

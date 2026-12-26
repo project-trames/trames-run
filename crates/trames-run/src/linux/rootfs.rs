@@ -60,14 +60,6 @@ pub fn prepare(init: &Init) -> Result<Vfs> {
     let spec = &init.spec;
     if spec
         .linux
-        .cgroups_path
-        .as_ref()
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Err("host cgroupsPath requires a delegated cgroup".into());
-    }
-    if spec
-        .linux
         .rootfs_propagation
         .as_deref()
         .is_some_and(|s| !matches!(s, "" | "private" | "rprivate"))
@@ -109,7 +101,18 @@ pub fn prepare(init: &Init) -> Result<Vfs> {
     if let Some(name) = &spec.domainname {
         vfs.set_uts_name(true, name.as_bytes())?;
     }
-    resources(&mut vfs, &spec.linux.resources)?;
+    for (name, value) in &spec.linux.sysctl {
+        let file = format!("/proc/sys/{}", name.replace('.', "/"));
+        write_control(&mut vfs, &file, value)?;
+    }
+    resources(
+        &mut vfs,
+        &spec.linux.resources,
+        spec.linux.cgroups_path.as_deref(),
+    )?;
+    if spec.linux.namespaces.iter().any(|ns| ns.kind == "cgroup") {
+        vfs.unshare_cgroup()?;
+    }
     vfs.mkdir_at(AT_FDCWD, b"/rootfs", 0o755)?;
     let source = init.bundle.join(&spec.root.path);
     let (root, _) = grant(&source, spec.root.readonly, true)?;
@@ -139,7 +142,7 @@ fn write_control(v: &mut Vfs, path: &str, value: &str) -> Result {
     Ok(())
 }
 
-fn resources(v: &mut Vfs, r: &Resources) -> Result {
+fn resources(v: &mut Vfs, r: &Resources, placement: Option<&str>) -> Result {
     let mut controllers = vec![];
     let mut limits = vec![];
     if let Some(pids) = &r.pids {
@@ -167,19 +170,45 @@ fn resources(v: &mut Vfs, r: &Resources) -> Result {
         controllers.push("+memory");
         limits.push(("memory.max", limit.to_string()));
     }
-    if limits.is_empty() {
+    if let Some(shares) = r.cpu.shares.filter(|s| *s != 0) {
+        if !controllers.contains(&"+cpu") {
+            controllers.push("+cpu");
+        }
+        let weight = 1 + (shares - 2) * 9999 / 262142;
+        limits.push(("cpu.weight", weight.to_string()));
+    }
+    for (key, list) in [("cpuset.cpus", &r.cpu.cpus), ("cpuset.mems", &r.cpu.mems)] {
+        if let Some(mask) = list.as_ref().filter(|s| !s.is_empty()) {
+            if !controllers.contains(&"+cpuset") {
+                controllers.push("+cpuset");
+            }
+            limits.push((key, mask.clone()));
+        }
+    }
+    // The engine's path names a node inside this sandbox. It is never
+    // concatenated with, or written to, the host's cgroup filesystem.
+    let path = placement.filter(|s| !s.trim_matches('/').is_empty());
+    if limits.is_empty() && path.is_none() {
         return Ok(());
     }
-    write_control(
-        v,
-        "/sys/fs/cgroup/cgroup.subtree_control",
-        &controllers.join(" "),
-    )?;
-    v.mkdir_at(AT_FDCWD, b"/sys/fs/cgroup/container", 0o755)?;
-    for (file, value) in limits {
-        write_control(v, &format!("/sys/fs/cgroup/container/{file}"), &value)?;
+    let mut group = "/sys/fs/cgroup".to_owned();
+    let enable = controllers.join(" ");
+    for name in path
+        .unwrap_or("container")
+        .split('/')
+        .filter(|s| !s.is_empty())
+    {
+        if !enable.is_empty() {
+            write_control(v, &format!("{group}/cgroup.subtree_control"), &enable)?;
+        }
+        group.push('/');
+        group.push_str(name);
+        v.mkdir_at(AT_FDCWD, group.as_bytes(), 0o755)?;
     }
-    write_control(v, "/sys/fs/cgroup/container/cgroup.procs", "0")
+    for (file, value) in limits {
+        write_control(v, &format!("{group}/{file}"), &value)?;
+    }
+    write_control(v, &format!("{group}/cgroup.procs"), "0")
 }
 
 fn directory(v: &mut Vfs, path: &str) -> Result {

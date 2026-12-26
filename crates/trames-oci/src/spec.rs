@@ -85,6 +85,8 @@ pub struct Process {
     pub terminal: bool,
     pub console_size: Option<ConsoleSize>,
     pub capabilities: Option<Capabilities>,
+    pub apparmor_profile: Option<String>,
+    pub oom_score_adj: Option<i32>,
     #[serde(default)]
     pub no_new_privileges: bool,
     #[serde(default)]
@@ -130,6 +132,8 @@ pub struct Rlimit {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Linux {
+    pub sysctl: BTreeMap<String, String>,
+    pub seccomp: Option<crate::seccomp::Seccomp>,
     pub devices: Vec<Device>,
     pub namespaces: Vec<Namespace>,
     pub resources: Resources,
@@ -150,21 +154,33 @@ pub struct Namespace {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Resources {
+    #[serde(rename = "blockIO")]
+    pub block_io: Option<BlockIo>,
     pub devices: Vec<DeviceRule>,
     pub memory: Memory,
     pub cpu: Cpu,
     pub pids: Option<Pids>,
 }
 
+/// Some engines always emit an empty blockIO object. Nonempty policies
+/// require an explicit virtual block device mapping.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockIo {}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Memory {
     pub limit: Option<i64>,
+    pub swap: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Cpu {
+    pub shares: Option<u64>,
+    pub cpus: Option<String>,
+    pub mems: Option<String>,
     pub quota: Option<i64>,
     pub period: Option<u64>,
 }
@@ -279,6 +295,19 @@ impl Process {
         {
             return Err("invalid process.user".into());
         }
+        if self
+            .apparmor_profile
+            .as_deref()
+            .is_some_and(|p| !matches!(p, "" | "unconfined"))
+        {
+            return Err("a named AppArmor profile cannot be applied to this guest".into());
+        }
+        if self
+            .oom_score_adj
+            .is_some_and(|n| !(-1000..=1000).contains(&n))
+        {
+            return Err("invalid process.oomScoreAdj".into());
+        }
         let mut limits = BTreeSet::new();
         for r in &self.rlimits {
             if !limits.insert(r.resource()?) || r.soft > r.hard {
@@ -350,6 +379,20 @@ impl Spec {
                 return Err(format!("invalid or duplicate namespace {}", ns.kind));
             }
         }
+        for (name, value) in &self.linux.sysctl {
+            if name
+                .split('.')
+                .any(|component| component.is_empty() || component.contains(['/', '\0']))
+                || value.contains('\0')
+            {
+                return Err(format!("invalid sysctl {name:?}"));
+            }
+        }
+        if let Some(path) = &self.linux.cgroups_path {
+            if path.contains('\0') || path.split('/').any(|s| matches!(s, "." | "..")) {
+                return Err(format!("invalid cgroupsPath {path:?}"));
+            }
+        }
         let mut devices = BTreeSet::new();
         for device in &self.linux.devices {
             if !absolute(&device.path)
@@ -376,6 +419,12 @@ impl Spec {
             }
         }
         if r.memory.limit.is_some_and(|v| v < -1 || v == 0)
+            || r.memory
+                .swap
+                .is_some_and(|v| v < -1 || (v > 0 && r.memory.limit.is_none_or(|m| m < 0 || m > v)))
+            || r.cpu
+                .shares
+                .is_some_and(|s| s != 0 && !(2..=262_144).contains(&s))
             || r.pids.as_ref().is_some_and(|p| p.limit < -1)
             || r.cpu.quota.is_some_and(|v| v < -1 || v == 0)
             || r.cpu
@@ -456,6 +505,10 @@ mod tests {
             json!({"namespaces":[{"type":"pid"},{"type":"pid"}]}),
             json!({"namespaces":[{"type":"network","path":"relative"}]}),
             json!({"resources":{"memory":{"limit":-2}}}),
+            json!({"sysctl":{"../bad":"1"}}),
+            json!({"cgroupsPath":"/a/../b"}),
+            json!({"resources":{"devices":[{"allow":true,"access":"x"}]}}),
+            json!({"resources":{"blockIO":{"weight":10}}}),
             json!({"readonlyPaths":["../x"]}),
         ] {
             let mut v = bundle();
